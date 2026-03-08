@@ -172,9 +172,10 @@ void renderGizmo(EditorContext& context, const ImVec2& imageMin, const ImVec2& i
         glm::value_ptr(model),
         nullptr,
         snapValues);
+    const bool isUsing = ImGuizmo::IsUsing();
+    const bool isOver = ImGuizmo::IsOver();
     ImGuizmo::PopID();
 
-    const bool isUsing = ImGuizmo::IsUsing();
     if (!session.active && !session.wasUsingLastFrame && isUsing) {
         session.active = true;
         session.scenario = activeScenario;
@@ -204,6 +205,8 @@ void renderGizmo(EditorContext& context, const ImVec2& imageMin, const ImVec2& i
     }
 
     session.wasUsingLastFrame = isUsing;
+    session.gizmoIsOver = isOver;
+    session.gizmoIsUsing = isUsing;
 }
 
 #endif
@@ -221,10 +224,9 @@ void handleViewportSelection(
         return;
     }
 #if EDITOR_ENABLE_GIZMO
-    if (context.gizmoTransformSession().active || context.gizmoTransformSession().wasUsingLastFrame) {
-        return;
-    }
-    if (ImGuizmo::IsOver() || ImGuizmo::IsUsing()) {
+    const auto& gizmoSession = context.gizmoTransformSession();
+    if (gizmoSession.active || gizmoSession.wasUsingLastFrame ||
+        gizmoSession.gizmoIsOver || gizmoSession.gizmoIsUsing) {
         return;
     }
 #endif

@@ -24,6 +24,8 @@ class SequencerModel;
 struct TransformEditSession {
     bool active = false;
     bool wasUsingLastFrame = false;
+    bool gizmoIsOver = false;
+    bool gizmoIsUsing = false;
     engine::runtime::IScenario* scenario = nullptr;
     int nodeId = -1;
     std::string commandLabel;
