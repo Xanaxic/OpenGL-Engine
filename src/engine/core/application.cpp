@@ -267,8 +267,16 @@ float renderMainMenuBar(
     return height;
 }
 
-constexpr float kToolbarBaseHeight = 36.0f;
-constexpr float kToolbarToolsHeight = 40.0f;
+float hostToolbarBottomSpacing() {
+    return std::max(2.0f, ImGui::GetStyle().ItemSpacing.y * 0.5f);
+}
+
+float computeHostToolbarHeight() {
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float rowHeight = ImGui::GetFrameHeight();
+    const float separatorGap = style.ItemSpacing.y;
+    return (style.WindowPadding.y * 2.0f) + rowHeight + separatorGap + rowHeight + hostToolbarBottomSpacing();
+}
 
 void renderToolbarContents(
     engine::editor::EditorContext& editorContext,
@@ -325,10 +333,12 @@ void renderToolbarContents(
     }
 
     ImGui::Separator();
+    const float bottomSpacing = hostToolbarBottomSpacing();
     if (showSelectionTools) {
         renderGizmoToolbarRow(editorContext);
+        ImGui::Dummy(ImVec2(0.0f, bottomSpacing));
     } else {
-        ImGui::Dummy(ImVec2(0.0f, ImGui::GetFrameHeight()));
+        ImGui::Dummy(ImVec2(0.0f, ImGui::GetFrameHeight() + bottomSpacing));
     }
 }
 
@@ -592,7 +602,7 @@ void Application::renderDockSpaceRoot() {
     ImGuiViewport* viewport = ImGui::GetMainViewport();
     const ImVec2 dockspacePosition = ImVec2(viewport->Pos.x, viewport->Pos.y + editorContext_.topChromeHeight());
     const ImVec2 dockspaceSize = ImVec2(viewport->Size.x, viewport->Size.y - editorContext_.topChromeHeight());
-    const float hostToolbarHeight = kToolbarBaseHeight + kToolbarToolsHeight;
+    const float hostToolbarHeight = computeHostToolbarHeight();
 
     ImGui::SetNextWindowPos(dockspacePosition);
     ImGui::SetNextWindowSize(dockspaceSize);
