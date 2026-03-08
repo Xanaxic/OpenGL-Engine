@@ -98,7 +98,8 @@ EditorHost
 │  ├─ ScenarioPanel
 │  ├─ ConsolePanel
 │  ├─ ProfilerPanel
-│  └─ RenderDebugPanel
+│  ├─ RenderDebugPanel
+│  └─ ResourceLogPanel
 └─ ViewportRenderSurface
 ```
 
@@ -120,6 +121,7 @@ EditorHost
 - 记录当前选中对象
 - 记录 viewport 焦点、尺寸与调试模式
 - 连接 panel 与 runtime
+- 持有 editor 对 runtime 的结构化访问入口，而不是让 panel 直接依赖 scenario 私有 ImGui 回调
 
 ### 5.3 `PanelRegistry`
 
@@ -157,10 +159,6 @@ ViewportPanel 必须负责：
 推荐流程：
 
 ```cpp
-viewportSurface.bind();
-currentScenario->onRender();
-viewportSurface.unbind();
-
 ImGui::Begin("Viewport");
 ImVec2 size = ImGui::GetContentRegionAvail();
 if (size changed) {
@@ -168,17 +166,28 @@ if (size changed) {
     currentScenario->onResize(newWidth, newHeight);
 }
 
+ctx.viewportFocused = ImGui::IsWindowFocused();
+ctx.viewportHovered = ImGui::IsWindowHovered();
+
+viewportSurface.bind();
+currentScenario->onRender(renderContext);
+viewportSurface.unbind();
+
 ImGui::Image(
     (ImTextureID)(uintptr_t)viewportSurface.getColorTexture(),
     size,
     ImVec2(0, 1),
     ImVec2(1, 0)
 );
-
-ctx.viewportFocused = ImGui::IsWindowFocused();
-ctx.viewportHovered = ImGui::IsWindowHovered();
 ImGui::End();
 ```
+
+关键顺序必须固定：
+
+- 先从 Viewport panel 取得本帧可用尺寸
+- 若尺寸变化，先 resize `ViewportSurface` 与 Scenario / Pass
+- 同一帧内用新尺寸完成离屏渲染
+- 最后再把结果提交给 `ImGui::Image`
 
 ### 6.3 Viewport 的硬性规则
 
@@ -199,6 +208,7 @@ ImGui::End();
 - Viewport 之外的 UI 操作绝不应驱动相机
 - 右键自由观察是显式模式，不是默认常驻模式
 - 鼠标、键盘、滚轮都必须由统一 `Input` 层协调
+- Scenario 不允许各自定义额外的 ImGui 输入豁免规则
 
 ### 7.2 明确规则
 
@@ -357,6 +367,11 @@ void Application::routeSceneInput() {
 
 这里表达的是“当前场景配置”，不是“旧 demo 参数遗留区”。
 
+额外约束：
+
+- `ScenarioPanel` 读取的是 scenario 暴露出来的结构化状态和命令
+- 不保留 `currentScenario->onImGuiRender()` 这类把 ImGui 绘制权直接下放给 scenario 的做法
+
 ## 12. 底部面板
 
 ### 12.1 ConsolePanel
@@ -432,6 +447,7 @@ struct EditorContext {
 - panel 不直接彼此引用
 - panel 通过 `EditorContext` 和 runtime service 交互
 - scenario 自身状态与 editor 状态分离
+- scenario 可以提供 editor 可读写的数据模型，但不能重新拥有 ImGui 生命周期
 
 ## 14. 样式方向
 
@@ -492,6 +508,7 @@ struct EditorContext {
 - SceneHierarchyPanel
 - InspectorPanel
 - RendererSettingsPanel
+- ScenarioPanel
 
 阶段出口：
 
@@ -517,6 +534,7 @@ struct EditorContext {
 - 单宿主运行时骨架
 - RenderTarget 与 Framebuffer 生命周期
 - Pass 体系初步建立
+- Paths 与最小 AssetManager 基线
 - 单例拆除
 - Scenario 系统成立
 

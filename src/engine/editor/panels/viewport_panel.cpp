@@ -1,0 +1,70 @@
+#include "engine/editor/panels/viewport_panel.h"
+
+#include "engine/editor/editor_context.h"
+#include "engine/editor/editor_theme.h"
+
+#include <ImGui/imgui.h>
+
+namespace engine::editor {
+
+const char* ViewportPanel::name() const {
+    return "Viewport";
+}
+
+PanelId ViewportPanel::panelId() const {
+    return PanelId::Viewport;
+}
+
+void ViewportPanel::render(EditorContext& context) {
+    if (!ImGui::Begin(name(), context.panelVisibility(panelId()))) {
+        context.setViewportHovered(false);
+        context.setViewportFocused(false);
+        context.setViewportPlatformHandle(nullptr);
+        ImGui::End();
+        return;
+    }
+
+    const ImVec2 available = ImGui::GetContentRegionAvail();
+    const int viewportWidth = static_cast<int>(available.x > 1.0f ? available.x : 1.0f);
+    const int viewportHeight = static_cast<int>(available.y > 1.0f ? available.y : 1.0f);
+    const bool resized =
+        viewportWidth != context.viewportWidth() ||
+        viewportHeight != context.viewportHeight();
+
+    context.markViewportResized(resized);
+    if (resized) {
+        context.setViewportSize(viewportWidth, viewportHeight);
+    }
+
+    context.setViewportHovered(ImGui::IsWindowHovered());
+    context.setViewportFocused(ImGui::IsWindowFocused());
+    if (ImGuiViewport* viewport = ImGui::GetWindowViewport(); viewport != nullptr) {
+        context.setViewportPlatformHandle(viewport->PlatformHandle);
+    } else {
+        context.setViewportPlatformHandle(nullptr);
+    }
+
+    if (context.viewportTexture() != 0) {
+        ImGui::Image(
+            reinterpret_cast<ImTextureID>(static_cast<intptr_t>(context.viewportTexture())),
+            available,
+            ImVec2(0.0f, 1.0f),
+            ImVec2(1.0f, 0.0f));
+
+        ImGui::SetCursorPos(ImVec2(12.0f, 12.0f));
+        ImGui::BeginChild("ViewportOverlay", ImVec2(220.0f, 52.0f), true, ImGuiWindowFlags_NoScrollbar);
+        const bool usingMonoFont = theme::pushMonospaceFont();
+        ImGui::Text("Resolution: %d x %d", viewportWidth, viewportHeight);
+        ImGui::Text("Input: %s", context.viewportFocused() || context.viewportHovered() ? "viewport" : "editor");
+        if (usingMonoFont) {
+            theme::popFont();
+        }
+        ImGui::EndChild();
+    } else {
+        ImGui::TextUnformatted("No viewport output yet.");
+    }
+
+    ImGui::End();
+}
+
+}  // namespace engine::editor

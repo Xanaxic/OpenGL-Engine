@@ -42,7 +42,7 @@ public:
     Camera(float posX, float posY, float posZ, float upX, float upY, float upZ, float yaw, float pitch);
     
     // Returns the view matrix calculated using Euler Angles and the LookAt Matrix
-    glm::mat4 GetViewMatrix();
+    glm::mat4 GetViewMatrix() const;
     // Processes input received from any keyboard-like input system
     void ProcessKeyboard(Camera_Movement direction, float deltaTime);
     // Processes input received from a mouse input system

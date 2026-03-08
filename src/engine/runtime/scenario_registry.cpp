@@ -1,0 +1,60 @@
+#include "engine/runtime/scenario_registry.h"
+
+#include "engine/runtime/scenario.h"
+
+namespace engine::runtime {
+
+void ScenarioRegistry::add(std::unique_ptr<IScenario> scenario) {
+    scenarios_.push_back(std::move(scenario));
+}
+
+void ScenarioRegistry::initialize() {
+    if (scenarios_.empty()) {
+        return;
+    }
+
+    activeIndex_ = 0;
+    scenarios_[activeIndex_]->onAttach();
+}
+
+IScenario* ScenarioRegistry::activeScenario() {
+    return activeIndex_ >= 0 ? scenarios_[activeIndex_].get() : nullptr;
+}
+
+const IScenario* ScenarioRegistry::activeScenario() const {
+    return activeIndex_ >= 0 ? scenarios_[activeIndex_].get() : nullptr;
+}
+
+const std::vector<std::unique_ptr<IScenario>>& ScenarioRegistry::scenarios() const {
+    return scenarios_;
+}
+
+int ScenarioRegistry::activeIndex() const {
+    return activeIndex_;
+}
+
+bool ScenarioRegistry::setActiveIndex(const int index) {
+    if (index < 0 || index >= static_cast<int>(scenarios_.size()) || index == activeIndex_) {
+        return false;
+    }
+
+    if (activeIndex_ >= 0) {
+        scenarios_[activeIndex_]->onDetach();
+    }
+
+    activeIndex_ = index;
+    scenarios_[activeIndex_]->onAttach();
+    return true;
+}
+
+bool ScenarioRegistry::setActiveByName(const std::string& name) {
+    for (int index = 0; index < static_cast<int>(scenarios_.size()); ++index) {
+        if (name == scenarios_[index]->getName()) {
+            return setActiveIndex(index);
+        }
+    }
+
+    return false;
+}
+
+}  // namespace engine::runtime

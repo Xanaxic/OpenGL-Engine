@@ -215,8 +215,7 @@ public:
     virtual void onAttach() = 0;
     virtual void onDetach() = 0;
     virtual void onUpdate(float deltaTime) = 0;
-    virtual void onRender() = 0;
-    virtual void onImGuiRender() = 0;
+    virtual void onRender(RenderContext& context) = 0;
     virtual void onResize(int width, int height) = 0;
 };
 ```
@@ -244,6 +243,14 @@ Scene Setup
 -> Final Composite
 -> Viewport Output
 ```
+
+Pass 之间的连接也必须是显式的。
+
+不允许长期依赖：
+
+- 通过全局变量传递上一通道结果
+- 在某个 pass 内直接偷读另一个 pass 的私有 FBO
+- 用“先调用谁后调用谁”的隐式顺序代替输入输出声明
 
 ### 6.3 旧 `main_bloom.cpp` 的正确去向
 
@@ -333,6 +340,7 @@ assets/
 | `src/main_csm.cpp` | 删除 | `ShadowScenario` 的参考来源 | 只保留功能，不保留入口 |
 | `src/main_hdr.cpp` | 删除 | `PostProcessScenario` + `HdrPass` | 抽取 HDR 流程 |
 | `src/main_shadowmap.cpp` | 删除 | `ShadowScenario` + `PointShadowPass` | 抽取点光阴影流程 |
+| `src/shadow.cpp` | 删除 | `ShadowScenario` + `PointShadowPass` 的参考来源 | 作为历史阴影入口一并收口 |
 | `src/main_dispmap.cpp` | 删除 | `MaterialLabScenario` | 抽取视差材质实验 |
 | `src/main_normal_map.cpp` | 删除 | `MaterialLabScenario` | 抽取法线材质实验 |
 | `src/main_uniform buffer.cpp` | 删除 | 后续 `RendererDebugScenario` 或测试面板 | 只保留知识点，不保留入口 |
@@ -408,6 +416,8 @@ public:
   virtual void initialize(int width, int height) = 0;
   virtual void resize(int width, int height) = 0;
   virtual void execute(RenderContext& context) = 0;
+  virtual const PassIODeclaration& getIODeclaration() const = 0;
+  virtual const std::vector<PassDebugView>& getDebugViews() const = 0;
   virtual void shutdown() = 0;
 };
 ```
@@ -417,6 +427,8 @@ public:
 - 每个 pass 必须拥有明确的输入、输出和中间资源
 - 每个 pass 必须可以单独 resize
 - 每个 pass 必须可以被 RenderDebugPanel 观察
+- `getIODeclaration()` 至少要声明本 pass 消费和产出的资源槽位
+- `getDebugViews()` 至少要暴露可命名的调试纹理或缓冲结果，避免调试面板硬编码 pass 私有对象
 
 ### 9.3 `RenderContext`
 
@@ -424,8 +436,9 @@ public:
 
 - 存放当前 Scene
 - 存放当前 Camera 与 Viewport 尺寸
-- 提供共享纹理、UBO、RenderTarget 的访问入口
+- 提供按名称访问的共享纹理、UBO、RenderTarget 入口
 - 提供调试标记与统计计数
+- 作为 pass 之间传递显式资源的唯一共享面
 
 禁止事项：
 
@@ -458,6 +471,7 @@ public:
 
 - 所有资源加载必须经由 `Paths` 或 `AssetManager`
 - 业务代码中不允许出现 `res/...`、`src/shaders/...` 字面路径
+- `Paths` 必须在早期落地，`AssetManager` 至少要提供最小缓存和失败日志基线，不能拖到 editor 接入后再补
 
 ### 9.5 `IScenario`
 
@@ -467,6 +481,8 @@ public:
 - Scenario 不负责窗口生命周期
 - Scenario 不直接创建 ImGui 上下文
 - Scenario 不自己抢占原始输入
+- Scenario 不直接输出 ImGui 控件
+- scenario 专属控制项必须以结构化状态和命令的形式暴露给 `ScenarioPanel`，而不是保留 `onImGuiRender()` 这类回调
 
 ## 10. 新的分阶段实施方案
 
@@ -584,7 +600,7 @@ public:
 - 不再有全局 `Camera`、全局时间变量、全局回调函数作为宿主骨架
 - 可以运行一个空白渲染循环并接入基础 ImGui 生命周期
 
-## Phase 2: 建立 RenderTarget 与 Pass 基础设施
+## Phase 2: 建立 RenderTarget、Pass 与最小资源基础设施
 
 目标：先把最容易反复推倒重写的渲染生命周期稳定下来。
 
@@ -597,10 +613,12 @@ public:
 - `include/engine/renderer/render_context.h`
 - `include/engine/renderer/render_pass.h`
 - `include/engine/renderer/primitives.h`
+- `include/engine/asset/asset_manager.h`
 - `src/engine/renderer/render_target.cpp`
 - `src/engine/renderer/framebuffer.cpp`
 - `src/engine/renderer/render_context.cpp`
 - `src/engine/renderer/primitives.cpp`
+- `src/engine/asset/asset_manager.cpp`
 
 ### 10.2.2 `Primitives` 的迁移来源
 
@@ -630,9 +648,20 @@ public:
 
 - initialize
 - resize
+- io declaration
+- debug view registration
 - shutdown
 
-### 10.2.4 Viewport 对接要求
+### 10.2.4 最小资源基线也要在这一阶段建立
+
+至少完成：
+
+- `Paths` 接管 shader、texture、model 的根路径解析
+- `AssetManager` 接管第一版 shader / texture / model 缓存
+- 统一加载失败日志，避免继续用散落的 `std::cout`
+- 为后续 `Scenario`、`SceneRenderer`、`RenderDebugPanel` 提供统一资源入口
+
+### 10.2.5 Viewport 对接要求
 
 从这一阶段开始，所有渲染代码都必须接受动态宽高输入。
 
@@ -641,13 +670,14 @@ public:
 - 1920x1080 硬编码 FBO 创建逻辑
 - 通过全局 `SCR_WIDTH`、`SCR_HEIGHT` 控制所有通道尺寸
 
-### 10.2.5 阶段出口
+### 10.2.6 阶段出口
 
 必须同时满足：
 
 - 存在统一的离屏渲染目标抽象
 - 任何一个 pass 都可以被 resize
 - Viewport 面板接入所需的底层能力已经齐备
+- 资源路径解析和最小缓存能力已经可供新架构直接使用
 
 ## Phase 3: 拆除单例并重建场景内容层
 
@@ -673,7 +703,7 @@ public:
 `Cube` 中的数据拆分：
 
 - 物体位置数组 -> `OutdoorSceneContent`
-- 纹理资源 -> `OutdoorSceneContent` 或 `AssetManager`
+- 纹理资源 -> `AssetManager` + `OutdoorSceneContent` 的显式引用
 - 光照 uniform 设置 -> `SceneRenderer`
 - 透明物排序 -> `TransparentRenderer`
 
@@ -727,13 +757,14 @@ public:
 - 一个 Scene 或 SceneFixture
 - 一组 RenderPass
 - 一组调试参数
-- 一组 editor 暴露状态
+- 一组 editor 暴露状态和命令
 
 不应持有：
 
 - GLFWwindow 原始控制权
 - ImGui context 生命周期
 - 全局静态资源句柄
+- 面向 ImGui 的直接绘制回调
 
 ### 10.4.3 旧 demo 到新 scenario 的映射细节
 
@@ -816,13 +847,14 @@ public:
 
 ### 10.6.2 Asset 方向
 
-至少完成：
+在 Phase 2 最小资源基线之上继续完善：
 
-- Shader 缓存
-- Texture 缓存
-- Model 缓存
-- 统一加载失败日志
+- 更稳定的 Shader 缓存
+- 更稳定的 Texture 缓存
+- 更稳定的 Model 缓存
+- 资源元数据与 editor 展示所需索引
 - 统一资源 key 规则
+- 热重载或失效重建策略的预留点
 
 ### 10.6.3 阶段出口
 

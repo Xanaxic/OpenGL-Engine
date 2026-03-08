@@ -1,15 +1,28 @@
-#include "Shader.h"
+#include "shader.h"
+#include "engine/core/logger.h"
+
+#include <filesystem>
 #include <fstream>
 #include <sstream>
-#include <iostream>
 
-Basic::Shader::Shader(const char* vertexPath, const char* fragmentPath, const char* geometryPath)
+namespace {
+
+std::string resolvePath(const char* path) {
+    const std::filesystem::path candidate(path);
+    if (candidate.is_absolute() || std::filesystem::exists(candidate)) {
+        return candidate.string();
+    }
+
+    return candidate.string();
+}
+
+}
+
+Shader::Shader(const char* vertexPath, const char* fragmentPath, const char* geometryPath)
 {
-    // Constructor implementation...
-    std::string basePath = "./src/shaders/";
-    std::string vertexFullPath = basePath + vertexPath;
-    std::string fragmentFullPath = basePath + fragmentPath;
-    std::string geometryFullPath = geometryPath != nullptr ? basePath + geometryPath : "";
+    const std::string vertexFullPath = resolvePath(vertexPath);
+    const std::string fragmentFullPath = resolvePath(fragmentPath);
+    const std::string geometryFullPath = geometryPath != nullptr ? resolvePath(geometryPath) : "";
 
     // 1. retrieve the vertex/fragment source code from filePath
     std::string vertexCode;
@@ -49,7 +62,7 @@ Basic::Shader::Shader(const char* vertexPath, const char* fragmentPath, const ch
     }
     catch (std::ifstream::failure& e)
     {
-        std::cout << "ERROR::SHADER::FILE_NOT_SUCCESSFULLY_READ: " << e.what() << std::endl;
+        engine::core::Logger::error(std::string("Shader file read failed: ") + e.what());
     }
     const char* vShaderCode = vertexCode.c_str();
     const char* fShaderCode = fragmentCode.c_str();
@@ -90,75 +103,75 @@ Basic::Shader::Shader(const char* vertexPath, const char* fragmentPath, const ch
         glDeleteShader(geometry);
 }
 
-void Basic::Shader::use() const
+void Shader::use() const
 {
     glUseProgram(ID);
 }
 
-void Basic::Shader::setBool(const std::string& name, bool value) const
+void Shader::setBool(const std::string& name, bool value) const
 {
     glUniform1i(glGetUniformLocation(ID, name.c_str()), (int)value);
 }
 
-void Basic::Shader::setInt(const std::string& name, int value) const
+void Shader::setInt(const std::string& name, int value) const
 {
     glUniform1i(glGetUniformLocation(ID, name.c_str()), value);
 }
 
-void Basic::Shader::setFloat(const std::string& name, float value) const
+void Shader::setFloat(const std::string& name, float value) const
 {
     glUniform1f(glGetUniformLocation(ID, name.c_str()), value);
 }
 
-void Basic::Shader::setVec2(const std::string& name, const glm::vec2& value) const
+void Shader::setVec2(const std::string& name, const glm::vec2& value) const
 {
     glUniform2fv(glGetUniformLocation(ID, name.c_str()), 1, &value[0]);
 }
 
-void Basic::Shader::setVec2(const std::string& name, float x, float y) const
+void Shader::setVec2(const std::string& name, float x, float y) const
 {
     glUniform2f(glGetUniformLocation(ID, name.c_str()), x, y);
 }
 
 // ------------------------------------------------------------------------
-void Basic::Shader::setVec3(const std::string& name, const glm::vec3& value) const
+void Shader::setVec3(const std::string& name, const glm::vec3& value) const
 {
     glUniform3fv(glGetUniformLocation(ID, name.c_str()), 1, &value[0]);
 }
-void Basic::Shader::setVec3(const std::string& name, float x, float y, float z) const
+void Shader::setVec3(const std::string& name, float x, float y, float z) const
 {
     glUniform3f(glGetUniformLocation(ID, name.c_str()), x, y, z);
 }
 
 // ------------------------------------------------------------------------
-void Basic::Shader::setVec4(const std::string& name, const glm::vec4& value) const
+void Shader::setVec4(const std::string& name, const glm::vec4& value) const
 {
     glUniform4fv(glGetUniformLocation(ID, name.c_str()), 1, &value[0]);
 }
-void Basic::Shader::setVec4(const std::string& name, float x, float y, float z, float w) const
+void Shader::setVec4(const std::string& name, float x, float y, float z, float w) const
 {
     glUniform4f(glGetUniformLocation(ID, name.c_str()), x, y, z, w);
 }
 
 // ------------------------------------------------------------------------
-void Basic::Shader::setMat2(const std::string& name, const glm::mat2& mat) const
+void Shader::setMat2(const std::string& name, const glm::mat2& mat) const
 {
     glUniformMatrix2fv(glGetUniformLocation(ID, name.c_str()), 1, GL_FALSE, &mat[0][0]);
 }
 
 // ------------------------------------------------------------------------
-void Basic::Shader::setMat3(const std::string& name, const glm::mat3& mat) const
+void Shader::setMat3(const std::string& name, const glm::mat3& mat) const
 {
     glUniformMatrix3fv(glGetUniformLocation(ID, name.c_str()), 1, GL_FALSE, &mat[0][0]);
 }
 
 // ------------------------------------------------------------------------
-void Basic::Shader::setMat4(const std::string& name, const glm::mat4& mat) const
+void Shader::setMat4(const std::string& name, const glm::mat4& mat) const
 {
     glUniformMatrix4fv(glGetUniformLocation(ID, name.c_str()), 1, GL_FALSE, &mat[0][0]);
 }
 
-void Basic::Shader::checkCompileErrors(GLuint shader, std::string type)
+void Shader::checkCompileErrors(GLuint shader, std::string type)
 {
     // checkCompileErrors implementation...
     GLint success;
@@ -169,7 +182,7 @@ void Basic::Shader::checkCompileErrors(GLuint shader, std::string type)
         if (!success)
         {
             glGetShaderInfoLog(shader, 1024, NULL, infoLog);
-            std::cout << "ERROR::SHADER_COMPILATION_ERROR of type: " << type << "\n" << infoLog << "\n -- --------------------------------------------------- -- " << std::endl;
+            engine::core::Logger::error("Shader compile error [" + type + "]: " + std::string(infoLog));
         }
     }
     else
@@ -178,7 +191,7 @@ void Basic::Shader::checkCompileErrors(GLuint shader, std::string type)
         if (!success)
         {
             glGetProgramInfoLog(shader, 1024, NULL, infoLog);
-            std::cout << "ERROR::PROGRAM_LINKING_ERROR of type: " << type << "\n" << infoLog << "\n -- --------------------------------------------------- -- " << std::endl;
+            engine::core::Logger::error("Shader link error [" + type + "]: " + std::string(infoLog));
         }
     }
 }
