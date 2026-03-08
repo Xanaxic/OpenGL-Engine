@@ -26,6 +26,7 @@ void PostProcessScenario::onAttach() {
     environmentState_.exposure = 1.0f;
     sceneContent_.initialize(assetManager_);
     hdrSceneBuffer_.initialize(width_, height_);
+    selectionPass_.initialize(width_, height_);
     bloomPass_.initialize(width_, height_);
     finalCompositePass_.initialize(width_, height_);
 
@@ -41,6 +42,7 @@ void PostProcessScenario::onAttach() {
 void PostProcessScenario::onDetach() {
     finalCompositePass_.shutdown();
     bloomPass_.shutdown();
+    selectionPass_.shutdown();
     hdrSceneBuffer_.shutdown();
     sceneContent_.shutdown();
 }
@@ -57,6 +59,7 @@ void PostProcessScenario::onRender(engine::renderer::RenderContext& context) {
 
     context.setEnvironmentState(&environmentState_);
     context.setSceneContent(&sceneContent_);
+    selectionPass_.execute(context);
 
     hdrSceneBuffer_.bind();
     glViewport(0, 0, width_, height_);
@@ -93,6 +96,7 @@ void PostProcessScenario::onResize(const int width, const int height) {
     width_ = width > 0 ? width : 1;
     height_ = height > 0 ? height : 1;
     hdrSceneBuffer_.resize(width_, height_);
+    selectionPass_.resize(width_, height_);
     bloomPass_.resize(width_, height_);
     finalCompositePass_.resize(width_, height_);
 }

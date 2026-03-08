@@ -1,6 +1,8 @@
 #pragma once
 
+#include "engine/editor/editor_command_stack.h"
 #include "engine/editor/editor_types.h"
+#include "engine/scene/transform.h"
 
 #include <array>
 #include <string>
@@ -10,6 +12,7 @@ class RenderContext;
 }
 
 namespace engine::runtime {
+class IScenario;
 class ScenarioRegistry;
 }
 
@@ -17,6 +20,15 @@ namespace engine::editor {
 
 class NodeGraphDocument;
 class SequencerModel;
+
+struct TransformEditSession {
+    bool active = false;
+    bool wasUsingLastFrame = false;
+    engine::runtime::IScenario* scenario = nullptr;
+    int nodeId = -1;
+    std::string commandLabel;
+    engine::scene::Transform before{};
+};
 
 enum class PanelId {
     Viewport,
@@ -71,6 +83,7 @@ public:
 
     void setSelectedEntityId(int entityId);
     int selectedEntityId() const;
+    std::string selectedEntityLabel() const;
 
     void setSelectedAssetPath(std::string path);
     const std::string& selectedAssetPath() const;
@@ -92,6 +105,15 @@ public:
 
     void setSequencer(SequencerModel* sequencer);
     SequencerModel* sequencer() const;
+
+    EditorCommandStack& commandStack();
+    const EditorCommandStack& commandStack() const;
+
+    TransformEditSession& gizmoTransformSession();
+    const TransformEditSession& gizmoTransformSession() const;
+    TransformEditSession& inspectorTransformSession();
+    const TransformEditSession& inspectorTransformSession() const;
+    void clearTransformEditSessions();
 
     void setFrameStats(float deltaTime, double totalTime);
     float deltaTime() const;
@@ -133,6 +155,9 @@ private:
     GridSettings gridSettings_{};
     NodeGraphDocument* nodeGraph_ = nullptr;
     SequencerModel* sequencer_ = nullptr;
+    EditorCommandStack commandStack_{};
+    TransformEditSession gizmoTransformSession_{};
+    TransformEditSession inspectorTransformSession_{};
 
     float deltaTime_ = 0.0f;
     double totalTime_ = 0.0;

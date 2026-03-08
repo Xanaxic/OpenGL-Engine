@@ -1,5 +1,7 @@
 #include "engine/renderer/render_context.h"
 
+#include <glad/glad.h>
+
 namespace engine::renderer {
 
 void RenderContext::beginFrame(
@@ -20,6 +22,10 @@ void RenderContext::beginFrame(
     pointLightPosition_ = glm::vec3(0.0f);
     pointShadowFarPlane_ = 25.0f;
     shadowMode_ = ShadowMode::None;
+    selectionFramebuffer_ = 0;
+    selectionObjectIdTexture_ = 0;
+    selectionWidth_ = 0;
+    selectionHeight_ = 0;
     finalOutputTexture_ = 0;
 }
 
@@ -124,6 +130,44 @@ void RenderContext::setShadowMode(const ShadowMode mode) {
 
 ShadowMode RenderContext::shadowMode() const {
     return shadowMode_;
+}
+
+void RenderContext::setSelectionReadback(
+    const unsigned int framebufferId,
+    const unsigned int textureId,
+    const int width,
+    const int height) {
+    selectionFramebuffer_ = framebufferId;
+    selectionObjectIdTexture_ = textureId;
+    selectionWidth_ = width;
+    selectionHeight_ = height;
+}
+
+unsigned int RenderContext::selectionObjectIdTexture() const {
+    return selectionObjectIdTexture_;
+}
+
+int RenderContext::readSelectionObjectId(const int pixelX, const int pixelY) const {
+    if (selectionFramebuffer_ == 0 ||
+        pixelX < 0 || pixelY < 0 ||
+        pixelX >= selectionWidth_ || pixelY >= selectionHeight_) {
+        return 0;
+    }
+
+    GLint previousReadFramebuffer = 0;
+    GLint previousReadBuffer = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFramebuffer);
+    glGetIntegerv(GL_READ_BUFFER, &previousReadBuffer);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, selectionFramebuffer_);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+
+    GLint objectId = 0;
+    glReadPixels(pixelX, pixelY, 1, 1, GL_RED_INTEGER, GL_INT, &objectId);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previousReadFramebuffer));
+    glReadBuffer(static_cast<GLenum>(previousReadBuffer));
+    return objectId;
 }
 
 void RenderContext::setFinalOutputTexture(const unsigned int textureId) {

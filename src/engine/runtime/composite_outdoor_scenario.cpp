@@ -21,6 +21,7 @@ void CompositeOutdoorScenario::onAttach() {
     environmentRenderer_.initialize(width_, height_);
     sunRenderer_.initialize(width_, height_);
     gBufferPass_.initialize(width_, height_);
+    selectionPass_.initialize(width_, height_);
     cascadeShadowPass_.initialize(2048, 2048);
     ssaoPass_.initialize(width_, height_);
     hdrPass_.initialize(width_, height_);
@@ -34,6 +35,7 @@ void CompositeOutdoorScenario::onDetach() {
     hdrPass_.shutdown();
     ssaoPass_.shutdown();
     cascadeShadowPass_.shutdown();
+    selectionPass_.shutdown();
     gBufferPass_.shutdown();
     sunRenderer_.shutdown();
     environmentRenderer_.shutdown();
@@ -53,6 +55,7 @@ void CompositeOutdoorScenario::onRender(engine::renderer::RenderContext& context
     context.setEnvironmentState(&environmentState_);
     context.setSceneContent(&sceneContent_);
 
+    selectionPass_.execute(context);
     gBufferPass_.execute(context);
     cascadeShadowPass_.execute(context);
     ssaoPass_.execute(context);
@@ -75,6 +78,7 @@ void CompositeOutdoorScenario::onResize(const int width, const int height) {
     environmentRenderer_.resize(width_, height_);
     sunRenderer_.resize(width_, height_);
     gBufferPass_.resize(width_, height_);
+    selectionPass_.resize(width_, height_);
     ssaoPass_.resize(width_, height_);
     hdrPass_.resize(width_, height_);
     bloomPass_.resize(width_, height_);

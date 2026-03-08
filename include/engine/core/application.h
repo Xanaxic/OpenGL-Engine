@@ -31,6 +31,7 @@ private:
     void render();
     void endFrame();
     void handleResize(int width, int height);
+    void handleEditorShortcuts();
     void routeSceneInput();
     void renderEditorChrome();
     void renderDockSpaceRoot();

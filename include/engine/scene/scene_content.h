@@ -15,6 +15,7 @@ namespace engine::scene {
 
 enum class SceneRenderMode {
     GBuffer,
+    Selection,
     DirectionalShadow,
     PointShadow,
     ForwardOpaque,

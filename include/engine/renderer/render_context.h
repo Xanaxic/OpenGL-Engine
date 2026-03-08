@@ -64,6 +64,10 @@ public:
     void setShadowMode(ShadowMode mode);
     ShadowMode shadowMode() const;
 
+    void setSelectionReadback(unsigned int framebufferId, unsigned int textureId, int width, int height);
+    unsigned int selectionObjectIdTexture() const;
+    int readSelectionObjectId(int pixelX, int pixelY) const;
+
     void setFinalOutputTexture(unsigned int textureId);
     unsigned int finalOutputTexture() const;
 
@@ -83,6 +87,10 @@ private:
     glm::vec3 pointLightPosition_{0.0f, 0.0f, 0.0f};
     float pointShadowFarPlane_ = 25.0f;
     ShadowMode shadowMode_ = ShadowMode::None;
+    unsigned int selectionFramebuffer_ = 0;
+    unsigned int selectionObjectIdTexture_ = 0;
+    int selectionWidth_ = 0;
+    int selectionHeight_ = 0;
     unsigned int finalOutputTexture_ = 0;
 };
 

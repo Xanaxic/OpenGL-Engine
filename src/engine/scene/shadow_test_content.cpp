@@ -56,7 +56,7 @@ void ShadowTestContent::initialize(engine::asset::AssetManager&) {
     glBindVertexArray(0);
 
     floorTransform_.translation = glm::vec3(0.0f);
-    floorTransform_.rotationDegrees = glm::vec3(0.0f);
+    floorTransform_.setRotationEulerDegrees(glm::vec3(0.0f));
     floorTransform_.scale = glm::vec3(1.0f);
 
     cubes_ = {
@@ -90,6 +90,21 @@ void ShadowTestContent::shutdown() {
 void ShadowTestContent::update(float) {}
 
 void ShadowTestContent::render(const SceneRenderMode mode, Shader& shader) const {
+    if (mode == SceneRenderMode::Selection) {
+        shader.setMat4("uModel", floorTransform_.matrix());
+        shader.setInt("uObjectId", 4);
+        glBindVertexArray(planeVao_);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glBindVertexArray(0);
+
+        for (const auto& cube : cubes_) {
+            shader.setMat4("uModel", cube.transform.matrix());
+            shader.setInt("uObjectId", cube.nodeId);
+            engine::renderer::Primitives::renderCube();
+        }
+        return;
+    }
+
     setShadowObjectState(mode, shader, floorTransform_.matrix(), glm::vec3(0.26f, 0.26f, 0.29f));
     glBindVertexArray(planeVao_);
     glDrawArrays(GL_TRIANGLES, 0, 6);
@@ -113,7 +128,7 @@ std::vector<engine::runtime::InspectorEntry> ShadowTestContent::inspectorData(co
         return {
             {"Node", cube->label},
             {"Position", formatVec3(cube->transform.translation)},
-            {"Rotation", formatVec3(cube->transform.rotationDegrees)},
+            {"Rotation", formatVec3(cube->transform.rotationEulerDegrees())},
             {"Scale", formatVec3(cube->transform.scale)},
         };
     }

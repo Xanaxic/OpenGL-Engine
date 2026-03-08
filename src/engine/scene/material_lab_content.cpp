@@ -37,7 +37,7 @@ void MaterialLabContent::initialize(engine::asset::AssetManager& assetManager) {
     heightMap_ = &assetManager.loadTexture("material_lab.parallax.height", {engine::core::Paths::texture("toy_box_disp.png"), false});
 
     quadTransform_.translation = glm::vec3(0.0f, 0.0f, 0.0f);
-    quadTransform_.rotationDegrees = glm::vec3(0.0f, 0.0f, 0.0f);
+    quadTransform_.setRotationEulerDegrees(glm::vec3(0.0f, 0.0f, 0.0f));
     quadTransform_.scale = glm::vec3(1.0f, 1.0f, 1.0f);
 
     nodes_ = {
@@ -58,11 +58,22 @@ void MaterialLabContent::shutdown() {
 
 void MaterialLabContent::update(const float deltaTime) {
     if (autoRotateQuad_) {
-        quadTransform_.rotationDegrees.y += deltaTime * 18.0f;
+        glm::vec3 rotationEulerDegrees = quadTransform_.rotationEulerDegrees();
+        rotationEulerDegrees.y += deltaTime * 18.0f;
+        quadTransform_.setRotationEulerDegrees(rotationEulerDegrees);
     }
 }
 
 void MaterialLabContent::render(const SceneRenderMode mode, Shader& shader) const {
+    if (mode == SceneRenderMode::Selection) {
+        shader.setMat4("uModel", quadTransform_.matrix());
+        shader.setInt("uObjectId", 2);
+        glBindVertexArray(quadVao_);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glBindVertexArray(0);
+        return;
+    }
+
     if (mode != SceneRenderMode::ForwardOpaque) {
         return;
     }
@@ -94,7 +105,7 @@ std::vector<engine::runtime::InspectorEntry> MaterialLabContent::inspectorData(c
         case 2:
             return {
                 {"Technique", mode_ == Mode::Parallax ? "Parallax Mapping" : "Normal Mapping"},
-                {"Rotation", formatVec3(quadTransform_.rotationDegrees)},
+                {"Rotation", formatVec3(quadTransform_.rotationEulerDegrees())},
                 {"Scale", formatVec3(quadTransform_.scale)},
             };
         case 3:
@@ -115,7 +126,7 @@ bool MaterialLabContent::getNodeTransform(const int nodeId, Transform& transform
     }
     if (nodeId == 3) {
         transform.translation = lightPosition_;
-        transform.rotationDegrees = glm::vec3(0.0f);
+        transform.setRotationEulerDegrees(glm::vec3(0.0f));
         transform.scale = glm::vec3(1.0f);
         return true;
     }

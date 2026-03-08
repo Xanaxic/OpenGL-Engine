@@ -8,6 +8,11 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
+option(EDITOR_ENABLE_GIZMO "Enable ImGuizmo integration" OFF)
+option(EDITOR_ENABLE_GRID "Enable viewport grid compositor" OFF)
+option(EDITOR_ENABLE_SEQUENCER "Enable ImSequencer panel" OFF)
+option(EDITOR_ENABLE_NODE_GRAPH "Enable imgui-node-editor panel" OFF)
+
 find_package(OpenGL REQUIRED)
 
 set(LIBRARY_DIR ${CMAKE_SOURCE_DIR}/lib)
@@ -27,6 +32,12 @@ list(REMOVE_ITEM ENGINE_SOURCES
     "${CMAKE_SOURCE_DIR}/src/engine/editor/panels/node_graph_panel.cpp"
     "${CMAKE_SOURCE_DIR}/src/engine/editor/panels/sequencer_panel.cpp")
 
+set(EDITOR_VENDOR_SOURCES)
+if(EDITOR_ENABLE_GIZMO)
+    list(APPEND EDITOR_VENDOR_SOURCES
+        "${CMAKE_SOURCE_DIR}/include/vendor/ImGuizmo/ImGuizmo.cpp")
+endif()
+
 set(APP_SOURCES
     src/main.cpp
     src/camera.cpp
@@ -37,6 +48,7 @@ set(APP_SOURCES
     src/glad.c
     ${ENGINE_SOURCES}
     ${IMGUI_SOURCES}
+    ${EDITOR_VENDOR_SOURCES}
 )
 
 add_executable(OpenGLEngine
@@ -55,6 +67,10 @@ target_include_directories(OpenGLEngine PRIVATE
 target_compile_definitions(OpenGLEngine PRIVATE
     PROJECT_ROOT_DIR="${CMAKE_SOURCE_DIR}"
     _CRT_SECURE_NO_WARNINGS
+    EDITOR_ENABLE_GIZMO=$<BOOL:${EDITOR_ENABLE_GIZMO}>
+    EDITOR_ENABLE_GRID=$<BOOL:${EDITOR_ENABLE_GRID}>
+    EDITOR_ENABLE_SEQUENCER=$<BOOL:${EDITOR_ENABLE_SEQUENCER}>
+    EDITOR_ENABLE_NODE_GRAPH=$<BOOL:${EDITOR_ENABLE_NODE_GRAPH}>
 )
 
 if(MSVC)

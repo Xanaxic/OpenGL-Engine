@@ -54,7 +54,7 @@ void PostProcessContent::initialize(engine::asset::AssetManager& assetManager) {
     woodTexture_ = &assetManager.loadTexture("post_process.wood", {engine::core::Paths::texture("wood.png"), true});
 
     floorTransform_.translation = glm::vec3(0.0f);
-    floorTransform_.rotationDegrees = glm::vec3(0.0f);
+    floorTransform_.setRotationEulerDegrees(glm::vec3(0.0f));
     floorTransform_.scale = glm::vec3(1.0f);
 
     cubes_ = {
@@ -98,6 +98,21 @@ void PostProcessContent::shutdown() {
 void PostProcessContent::update(float) {}
 
 void PostProcessContent::render(const SceneRenderMode mode, Shader& shader) const {
+    if (mode == SceneRenderMode::Selection) {
+        shader.setMat4("uModel", floorTransform_.matrix());
+        shader.setInt("uObjectId", 2);
+        glBindVertexArray(planeVao_);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glBindVertexArray(0);
+
+        for (const auto& cube : cubes_) {
+            shader.setMat4("uModel", cube.transform.matrix());
+            shader.setInt("uObjectId", cube.nodeId);
+            engine::renderer::Primitives::renderCube();
+        }
+        return;
+    }
+
     if (mode != SceneRenderMode::ForwardOpaque) {
         return;
     }
@@ -131,7 +146,7 @@ std::vector<engine::runtime::InspectorEntry> PostProcessContent::inspectorData(c
         return {
             {"Node", cube->label},
             {"Position", formatVec3(cube->transform.translation)},
-            {"Rotation", formatVec3(cube->transform.rotationDegrees)},
+            {"Rotation", formatVec3(cube->transform.rotationEulerDegrees())},
             {"Scale", formatVec3(cube->transform.scale)},
         };
     }

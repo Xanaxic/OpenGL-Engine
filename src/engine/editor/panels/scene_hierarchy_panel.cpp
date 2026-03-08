@@ -47,6 +47,7 @@ void SceneHierarchyPanel::render(EditorContext& context) {
         const bool selected = context.selectedEntityId() == node.id;
         if (ImGui::Selectable(node.label.c_str(), selected)) {
             context.setSelectedEntityId(node.id);
+            context.setSelectedAssetPath({});
         }
         if (node.editableTransform) {
             ImGui::SameLine();

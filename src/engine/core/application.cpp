@@ -23,11 +23,153 @@
 #include <ImGui/imgui.h>
 #include <ImGui/imgui_internal.h>
 
+#include <algorithm>
 #include <memory>
+#include <string>
 
 namespace engine::core {
 
 namespace {
+
+bool activateScenario(
+    engine::editor::EditorContext& editorContext,
+    engine::runtime::ScenarioRegistry& scenarioRegistry,
+    const int index) {
+    if (!scenarioRegistry.setActiveIndex(index)) {
+        return false;
+    }
+
+    editorContext.setSelectedEntityId(-1);
+    editorContext.setSelectedAssetPath({});
+    editorContext.commandStack().clear();
+    editorContext.clearTransformEditSessions();
+    return true;
+}
+
+bool hasEditableSelection(
+    engine::editor::EditorContext& editorContext,
+    engine::runtime::ScenarioRegistry& scenarioRegistry,
+    engine::runtime::IScenario*& scenario) {
+    scenario = scenarioRegistry.activeScenario();
+    return scenario != nullptr &&
+        editorContext.selectedEntityId() >= 0 &&
+        scenario->canEditTransform(editorContext.selectedEntityId());
+}
+
+bool drawToolbarButton(const char* label, const bool active, const bool enabled = true) {
+    const ImVec4 activeColor(0.21f, 0.63f, 0.60f, 1.0f);
+    const ImVec4 activeHovered(0.27f, 0.73f, 0.69f, 1.0f);
+    const ImVec4 activePressed(0.18f, 0.52f, 0.49f, 1.0f);
+
+    if (!enabled) {
+        ImGui::BeginDisabled();
+    }
+    if (active) {
+        ImGui::PushStyleColor(ImGuiCol_Button, activeColor);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, activeHovered);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, activePressed);
+    }
+
+    const float width = ImGui::CalcTextSize(label).x + 18.0f;
+    const bool clicked = ImGui::Button(label, ImVec2(width, 0.0f));
+
+    if (active) {
+        ImGui::PopStyleColor(3);
+    }
+    if (!enabled) {
+        ImGui::EndDisabled();
+    }
+    return clicked;
+}
+
+void renderGizmoToolbarRow(engine::editor::EditorContext& editorContext) {
+#if EDITOR_ENABLE_GIZMO
+    const bool usingSmallFont = engine::editor::theme::pushSmallFont();
+    auto& snap = editorContext.gizmoSnap();
+
+    ImGui::TextDisabled("Transform");
+    ImGui::SameLine();
+    if (drawToolbarButton("T", editorContext.gizmoOperation() == engine::editor::GizmoOperation::Translate)) {
+        editorContext.setGizmoOperation(engine::editor::GizmoOperation::Translate);
+    }
+    ImGui::SameLine();
+    if (drawToolbarButton("E", editorContext.gizmoOperation() == engine::editor::GizmoOperation::Rotate)) {
+        editorContext.setGizmoOperation(engine::editor::GizmoOperation::Rotate);
+    }
+    ImGui::SameLine();
+    if (drawToolbarButton("R", editorContext.gizmoOperation() == engine::editor::GizmoOperation::Scale)) {
+        editorContext.setGizmoOperation(engine::editor::GizmoOperation::Scale);
+        editorContext.setGizmoMode(engine::editor::GizmoMode::Local);
+    }
+
+    ImGui::SameLine(0.0f, 10.0f);
+    ImGui::TextDisabled("|");
+    ImGui::SameLine(0.0f, 10.0f);
+
+    const bool allowWorldMode = editorContext.gizmoOperation() != engine::editor::GizmoOperation::Scale;
+    ImGui::TextDisabled("Space");
+    ImGui::SameLine();
+    if (drawToolbarButton("Local", editorContext.gizmoMode() == engine::editor::GizmoMode::Local)) {
+        editorContext.setGizmoMode(engine::editor::GizmoMode::Local);
+    }
+    ImGui::SameLine();
+    if (drawToolbarButton("World", editorContext.gizmoMode() == engine::editor::GizmoMode::World, allowWorldMode)) {
+        editorContext.setGizmoMode(engine::editor::GizmoMode::World);
+    }
+
+    ImGui::SameLine(0.0f, 10.0f);
+    ImGui::TextDisabled("|");
+    ImGui::SameLine(0.0f, 10.0f);
+
+    ImGui::TextDisabled("Snap");
+    ImGui::SameLine();
+    if (drawToolbarButton("Snap", snap.enabled)) {
+        snap.enabled = !snap.enabled;
+    }
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(72.0f);
+    if (editorContext.gizmoOperation() == engine::editor::GizmoOperation::Translate) {
+        float value = snap.translation[0];
+        if (ImGui::DragFloat("##ToolbarTranslateSnap", &value, 0.1f, 0.01f, 1000.0f, "%.2f")) {
+            snap.translation = {value, value, value};
+        }
+    } else if (editorContext.gizmoOperation() == engine::editor::GizmoOperation::Rotate) {
+        ImGui::DragFloat("##ToolbarRotateSnap", &snap.rotationDegrees, 0.5f, 0.1f, 180.0f, "%.1f");
+    } else {
+        float value = snap.scale[0];
+        if (ImGui::DragFloat("##ToolbarScaleSnap", &value, 0.01f, 0.01f, 10.0f, "%.2f")) {
+            snap.scale = {value, value, value};
+        }
+    }
+
+    ImGui::SameLine(0.0f, 10.0f);
+    ImGui::TextDisabled("|");
+    ImGui::SameLine(0.0f, 10.0f);
+
+    ImGui::TextDisabled("History");
+    ImGui::SameLine();
+    if (drawToolbarButton("Undo", false, editorContext.commandStack().canUndo())) {
+        editorContext.commandStack().undo();
+    }
+    ImGui::SameLine();
+    if (drawToolbarButton("Redo", false, editorContext.commandStack().canRedo())) {
+        editorContext.commandStack().redo();
+    }
+
+    ImGui::SameLine(0.0f, 10.0f);
+    ImGui::TextDisabled("|");
+    ImGui::SameLine(0.0f, 10.0f);
+    ImGui::TextDisabled("Selection");
+    ImGui::SameLine();
+    ImGui::TextUnformatted(editorContext.selectedEntityLabel().c_str());
+
+    if (usingSmallFont) {
+        engine::editor::theme::popFont();
+    }
+#else
+    (void)editorContext;
+#endif
+}
 
 float renderMainMenuBar(
     engine::editor::EditorContext& editorContext,
@@ -49,6 +191,31 @@ float renderMainMenuBar(
         ImGui::EndMenu();
     }
 
+    if (ImGui::BeginMenu("Edit")) {
+        const std::string undoLabel = editorContext.commandStack().undoLabel().empty()
+            ? "Undo"
+            : "Undo " + editorContext.commandStack().undoLabel();
+        const std::string redoLabel = editorContext.commandStack().redoLabel().empty()
+            ? "Redo"
+            : "Redo " + editorContext.commandStack().redoLabel();
+
+        if (ImGui::MenuItem(
+                undoLabel.c_str(),
+                "Ctrl+Z",
+                false,
+                editorContext.commandStack().canUndo())) {
+            editorContext.commandStack().undo();
+        }
+        if (ImGui::MenuItem(
+                redoLabel.c_str(),
+                "Ctrl+Y / Ctrl+Shift+Z",
+                false,
+                editorContext.commandStack().canRedo())) {
+            editorContext.commandStack().redo();
+        }
+        ImGui::EndMenu();
+    }
+
     if (ImGui::BeginMenu("View")) {
         for (const auto& panel : panelRegistry.panels()) {
             const bool visible = editorContext.isPanelVisible(panel->panelId());
@@ -65,7 +232,7 @@ float renderMainMenuBar(
         for (int index = 0; index < static_cast<int>(scenarioRegistry.scenarios().size()); ++index) {
             const bool active = index == scenarioRegistry.activeIndex();
             if (ImGui::MenuItem(scenarioRegistry.scenarios()[index]->getName(), nullptr, active)) {
-                scenarioRegistry.setActiveIndex(index);
+                activateScenario(editorContext, scenarioRegistry, index);
             }
         }
         ImGui::EndMenu();
@@ -100,12 +267,15 @@ float renderMainMenuBar(
     return height;
 }
 
-constexpr float kToolbarHeight = 34.0f;
+constexpr float kToolbarBaseHeight = 36.0f;
+constexpr float kToolbarToolsHeight = 40.0f;
 
 void renderToolbarContents(
     engine::editor::EditorContext& editorContext,
     engine::runtime::ScenarioRegistry& scenarioRegistry,
     Window& window) {
+    engine::runtime::IScenario* scenario = nullptr;
+    const bool showSelectionTools = hasEditableSelection(editorContext, scenarioRegistry, scenario);
     const bool usingSmallFont = engine::editor::theme::pushSmallFont();
 
     ImGui::AlignTextToFramePadding();
@@ -121,7 +291,7 @@ void renderToolbarContents(
         for (int index = 0; index < static_cast<int>(scenarioRegistry.scenarios().size()); ++index) {
             const bool selected = index == scenarioRegistry.activeIndex();
             if (ImGui::Selectable(scenarioRegistry.scenarios()[index]->getName(), selected)) {
-                scenarioRegistry.setActiveIndex(index);
+                activateScenario(editorContext, scenarioRegistry, index);
             }
             if (selected) {
                 ImGui::SetItemDefaultFocus();
@@ -152,6 +322,13 @@ void renderToolbarContents(
 
     if (usingSmallFont) {
         engine::editor::theme::popFont();
+    }
+
+    ImGui::Separator();
+    if (showSelectionTools) {
+        renderGizmoToolbarRow(editorContext);
+    } else {
+        ImGui::Dummy(ImVec2(0.0f, ImGui::GetFrameHeight()));
     }
 }
 
@@ -238,6 +415,7 @@ void Application::beginFrame() {
     editorContext_.setFrameStats(time_.deltaTime(), time_.totalTime());
     imguiLayer_.beginFrame();
     renderEditorChrome();
+    handleEditorShortcuts();
     routeSceneInput();
     cameraController_.update(input_, time_.deltaTime());
 }
@@ -291,6 +469,26 @@ void Application::endFrame() {
 
 void Application::handleResize(const int width, const int height) {
     glViewport(0, 0, width, height);
+}
+
+void Application::handleEditorShortcuts() {
+    ImGuiIO& io = ImGui::GetIO();
+    if (io.WantTextInput) {
+        return;
+    }
+
+    const bool chordPressed = io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false);
+    if (chordPressed && io.KeyShift) {
+        editorContext_.commandStack().redo();
+        return;
+    }
+    if (chordPressed) {
+        editorContext_.commandStack().undo();
+        return;
+    }
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y, false)) {
+        editorContext_.commandStack().redo();
+    }
 }
 
 void Application::routeSceneInput() {
@@ -394,6 +592,7 @@ void Application::renderDockSpaceRoot() {
     ImGuiViewport* viewport = ImGui::GetMainViewport();
     const ImVec2 dockspacePosition = ImVec2(viewport->Pos.x, viewport->Pos.y + editorContext_.topChromeHeight());
     const ImVec2 dockspaceSize = ImVec2(viewport->Size.x, viewport->Size.y - editorContext_.topChromeHeight());
+    const float hostToolbarHeight = kToolbarBaseHeight + kToolbarToolsHeight;
 
     ImGui::SetNextWindowPos(dockspacePosition);
     ImGui::SetNextWindowSize(dockspaceSize);
@@ -415,7 +614,7 @@ void Application::renderDockSpaceRoot() {
     engine::editor::theme::pushHostToolbarStyle();
     ImGui::BeginChild(
         "HostToolbar",
-        ImVec2(0.0f, kToolbarHeight),
+        ImVec2(0.0f, hostToolbarHeight),
         ImGuiChildFlags_Border,
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings);
     renderToolbarContents(editorContext_, scenarioRegistry_, window_);
@@ -426,10 +625,17 @@ void Application::renderDockSpaceRoot() {
     const ImVec2 availableDockspace = ImGui::GetContentRegionAvail();
     ImGui::DockSpace(dockspaceId, availableDockspace, ImGuiDockNodeFlags_None);
 
+    if (ImGuiDockNode* dockNode = ImGui::DockBuilderGetNode(dockspaceId); dockNode != nullptr) {
+        ImGui::DockBuilderSetNodePos(
+            dockspaceId,
+            ImVec2(dockspacePosition.x, dockspacePosition.y + hostToolbarHeight));
+        ImGui::DockBuilderSetNodeSize(dockspaceId, availableDockspace);
+    }
+
     if (editorContext_.layoutResetRequested() || ImGui::DockBuilderGetNode(dockspaceId) == nullptr) {
         ImGui::DockBuilderRemoveNode(dockspaceId);
         ImGui::DockBuilderAddNode(dockspaceId, ImGuiDockNodeFlags_DockSpace);
-        ImGui::DockBuilderSetNodePos(dockspaceId, ImVec2(dockspacePosition.x, dockspacePosition.y + kToolbarHeight));
+        ImGui::DockBuilderSetNodePos(dockspaceId, ImVec2(dockspacePosition.x, dockspacePosition.y + hostToolbarHeight));
         ImGui::DockBuilderSetNodeSize(dockspaceId, availableDockspace);
 
         ImGuiID leftNode = 0;

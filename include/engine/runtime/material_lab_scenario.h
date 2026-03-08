@@ -1,5 +1,6 @@
 #pragma once
 
+#include "engine/renderer/passes/selection_pass.h"
 #include "engine/renderer/render_target.h"
 #include "engine/scene/material_lab_content.h"
 #include "engine/runtime/scenario.h"
@@ -35,6 +36,7 @@ private:
     engine::asset::AssetManager& assetManager_;
     engine::scene::MaterialLabContent sceneContent_;
     engine::renderer::RenderTarget viewportTarget_;
+    engine::renderer::SelectionPass selectionPass_;
     Shader* normalShader_ = nullptr;
     Shader* parallaxShader_ = nullptr;
     int width_ = 1280;

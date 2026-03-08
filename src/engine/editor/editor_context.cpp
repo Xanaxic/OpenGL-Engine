@@ -1,5 +1,8 @@
 #include "engine/editor/editor_context.h"
 
+#include "engine/runtime/scenario.h"
+#include "engine/runtime/scenario_registry.h"
+
 #include <utility>
 
 namespace engine::editor {
@@ -152,11 +155,33 @@ float EditorContext::topChromeHeight() const {
 }
 
 void EditorContext::setSelectedEntityId(const int entityId) {
+    if (selectedEntityId_ != entityId) {
+        clearTransformEditSessions();
+    }
     selectedEntityId_ = entityId;
 }
 
 int EditorContext::selectedEntityId() const {
     return selectedEntityId_;
+}
+
+std::string EditorContext::selectedEntityLabel() const {
+    if (scenarioRegistry_ == nullptr || selectedEntityId_ < 0) {
+        return {};
+    }
+
+    const engine::runtime::IScenario* scenario = scenarioRegistry_->activeScenario();
+    if (scenario == nullptr) {
+        return {};
+    }
+
+    for (const auto& node : scenario->sceneNodes()) {
+        if (node.id == selectedEntityId_) {
+            return node.label;
+        }
+    }
+
+    return "Node " + std::to_string(selectedEntityId_);
 }
 
 void EditorContext::setSelectedAssetPath(std::string path) {
@@ -213,6 +238,35 @@ void EditorContext::setSequencer(SequencerModel* sequencer) {
 
 SequencerModel* EditorContext::sequencer() const {
     return sequencer_;
+}
+
+EditorCommandStack& EditorContext::commandStack() {
+    return commandStack_;
+}
+
+const EditorCommandStack& EditorContext::commandStack() const {
+    return commandStack_;
+}
+
+TransformEditSession& EditorContext::gizmoTransformSession() {
+    return gizmoTransformSession_;
+}
+
+const TransformEditSession& EditorContext::gizmoTransformSession() const {
+    return gizmoTransformSession_;
+}
+
+TransformEditSession& EditorContext::inspectorTransformSession() {
+    return inspectorTransformSession_;
+}
+
+const TransformEditSession& EditorContext::inspectorTransformSession() const {
+    return inspectorTransformSession_;
+}
+
+void EditorContext::clearTransformEditSessions() {
+    gizmoTransformSession_ = {};
+    inspectorTransformSession_ = {};
 }
 
 void EditorContext::setFrameStats(const float deltaTime, const double totalTime) {

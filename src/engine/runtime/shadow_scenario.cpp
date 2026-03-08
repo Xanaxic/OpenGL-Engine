@@ -30,6 +30,7 @@ void ShadowScenario::onAttach() {
 
     sceneContent_.initialize(assetManager_);
     gBufferPass_.initialize(width_, height_);
+    selectionPass_.initialize(width_, height_);
     cascadeShadowPass_.initialize(2048, 2048);
     pointShadowPass_.initialize(1024, 1024);
     ssaoPass_.initialize(width_, height_);
@@ -55,6 +56,7 @@ void ShadowScenario::onDetach() {
     ssaoPass_.shutdown();
     pointShadowPass_.shutdown();
     cascadeShadowPass_.shutdown();
+    selectionPass_.shutdown();
     gBufferPass_.shutdown();
     sceneContent_.shutdown();
 }
@@ -70,6 +72,7 @@ void ShadowScenario::onRender(engine::renderer::RenderContext& context) {
 
     context.setEnvironmentState(&environmentState_);
     context.setSceneContent(&sceneContent_);
+    selectionPass_.execute(context);
 
     if (mode_ == Mode::DirectionalCascade) {
         gBufferPass_.execute(context);
@@ -91,6 +94,7 @@ void ShadowScenario::onResize(const int width, const int height) {
     width_ = width > 0 ? width : 1;
     height_ = height > 0 ? height : 1;
     gBufferPass_.resize(width_, height_);
+    selectionPass_.resize(width_, height_);
     ssaoPass_.resize(width_, height_);
     hdrPass_.resize(width_, height_);
     hdrSceneBuffer_.resize(width_, height_);

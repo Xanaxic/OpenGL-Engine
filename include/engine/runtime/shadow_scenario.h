@@ -7,6 +7,7 @@
 #include "engine/renderer/passes/gbuffer_pass.h"
 #include "engine/renderer/passes/hdr_pass.h"
 #include "engine/renderer/passes/point_shadow_pass.h"
+#include "engine/renderer/passes/selection_pass.h"
 #include "engine/renderer/passes/ssao_pass.h"
 #include "engine/scene/environment_state.h"
 #include "engine/scene/shadow_test_content.h"
@@ -52,6 +53,7 @@ private:
     engine::scene::EnvironmentState environmentState_;
     engine::scene::ShadowTestContent sceneContent_;
     engine::renderer::GBufferPass gBufferPass_;
+    engine::renderer::SelectionPass selectionPass_;
     engine::renderer::CascadeShadowPass cascadeShadowPass_;
     engine::renderer::PointShadowPass pointShadowPass_;
     engine::renderer::SsaoPass ssaoPass_;

@@ -25,6 +25,11 @@ void setObjectState(const SceneRenderMode mode, Shader& shader, const glm::mat4&
     }
 }
 
+void setSelectionState(Shader& shader, const glm::mat4& transform, const int objectId) {
+    shader.setMat4("uModel", transform);
+    shader.setInt("uObjectId", objectId);
+}
+
 std::string formatVec3(const glm::vec3& value) {
     std::ostringstream stream;
     stream.setf(std::ios::fixed);
@@ -117,6 +122,33 @@ void OutdoorSceneContent::shutdown() {
 void OutdoorSceneContent::update(float) {}
 
 void OutdoorSceneContent::render(SceneRenderMode mode, Shader& shader) const {
+    if (mode == SceneRenderMode::Selection) {
+        for (const auto& instance : blocks_) {
+            setSelectionState(shader, instance.transform.matrix(), instance.nodeId);
+            engine::renderer::Primitives::renderCube();
+        }
+
+        for (const auto& instance : windows_) {
+            setSelectionState(shader, instance.transform.matrix(), instance.nodeId);
+            engine::renderer::Primitives::renderCube();
+        }
+
+        for (const auto& instance : trees_) {
+            setSelectionState(shader, instance.transform.matrix(), instance.nodeId);
+            if (treeModel_ != nullptr) {
+                treeModel_->Draw(shader);
+            }
+        }
+
+        for (const auto& instance : shrubs_) {
+            setSelectionState(shader, instance.transform.matrix(), instance.nodeId);
+            if (shrubModel_ != nullptr) {
+                shrubModel_->Draw(shader);
+            }
+        }
+        return;
+    }
+
     renderPrimitiveSet(mode, shader);
 
     for (const auto& instance : trees_) {
@@ -143,7 +175,7 @@ std::vector<engine::runtime::InspectorEntry> OutdoorSceneContent::inspectorData(
         return {
             {"Node", instance->label},
             {"Position", formatVec3(instance->transform.translation)},
-            {"Rotation", formatVec3(instance->transform.rotationDegrees)},
+            {"Rotation", formatVec3(instance->transform.rotationEulerDegrees())},
             {"Scale", formatVec3(instance->transform.scale)},
         };
     }

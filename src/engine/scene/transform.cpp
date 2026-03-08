@@ -11,11 +11,27 @@
 
 namespace engine::scene {
 
+Transform::Transform(
+    const glm::vec3 translation,
+    const glm::vec3 rotationEulerDegrees,
+    const glm::vec3 scale)
+    : translation(translation),
+      scale(scale) {
+    setRotationEulerDegrees(rotationEulerDegrees);
+}
+
 glm::mat4 Transform::matrix() const {
-    const glm::quat rotation = glm::quat(glm::radians(rotationDegrees));
     return glm::translate(glm::mat4(1.0f), translation) *
-        glm::mat4_cast(rotation) *
+        glm::mat4_cast(glm::normalize(rotation)) *
         glm::scale(glm::mat4(1.0f), scale);
+}
+
+glm::vec3 Transform::rotationEulerDegrees() const {
+    return glm::degrees(glm::eulerAngles(glm::normalize(rotation)));
+}
+
+void Transform::setRotationEulerDegrees(const glm::vec3 rotationEulerDegrees) {
+    rotation = glm::normalize(glm::quat(glm::radians(rotationEulerDegrees)));
 }
 
 Transform Transform::fromMatrix(const glm::mat4& sourceMatrix) {
@@ -25,7 +41,7 @@ Transform Transform::fromMatrix(const glm::mat4& sourceMatrix) {
     glm::vec4 perspective(0.0f);
     glm::quat orientation;
     glm::decompose(sourceMatrix, result.scale, orientation, result.translation, skew, perspective);
-    result.rotationDegrees = glm::degrees(glm::eulerAngles(glm::normalize(orientation)));
+    result.rotation = glm::normalize(orientation);
 
     return result;
 }

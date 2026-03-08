@@ -6,6 +6,7 @@
 #include "engine/renderer/passes/gbuffer_pass.h"
 #include "engine/renderer/passes/bloom_pass.h"
 #include "engine/renderer/passes/hdr_pass.h"
+#include "engine/renderer/passes/selection_pass.h"
 #include "engine/renderer/passes/ssao_pass.h"
 #include "engine/renderer/sun_renderer.h"
 #include "engine/scene/outdoor_scene_content.h"
@@ -43,6 +44,7 @@ private:
     engine::renderer::EnvironmentRenderer environmentRenderer_;
     engine::renderer::SunRenderer sunRenderer_;
     engine::renderer::GBufferPass gBufferPass_;
+    engine::renderer::SelectionPass selectionPass_;
     engine::renderer::CascadeShadowPass cascadeShadowPass_;
     engine::renderer::SsaoPass ssaoPass_;
     engine::renderer::HdrPass hdrPass_;

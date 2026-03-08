@@ -33,7 +33,12 @@ void ScenarioPanel::render(EditorContext& context) {
         for (int index = 0; index < static_cast<int>(registry->scenarios().size()); ++index) {
             const bool selected = index == registry->activeIndex();
             if (ImGui::Selectable(registry->scenarios()[index]->getName(), selected)) {
-                registry->setActiveIndex(index);
+                if (registry->setActiveIndex(index)) {
+                    context.setSelectedEntityId(-1);
+                    context.setSelectedAssetPath({});
+                    context.commandStack().clear();
+                    context.clearTransformEditSessions();
+                }
             }
         }
 

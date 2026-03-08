@@ -23,6 +23,7 @@ const char* MaterialLabScenario::getName() const {
 void MaterialLabScenario::onAttach() {
     sceneContent_.initialize(assetManager_);
     viewportTarget_.initialize(width_, height_, "MaterialLabViewport");
+    selectionPass_.initialize(width_, height_);
     normalShader_ = &assetManager_.loadShader(
         "scene.material_lab.normal",
         {
@@ -40,6 +41,7 @@ void MaterialLabScenario::onAttach() {
 }
 
 void MaterialLabScenario::onDetach() {
+    selectionPass_.shutdown();
     viewportTarget_.shutdown();
     sceneContent_.shutdown();
 }
@@ -53,6 +55,9 @@ void MaterialLabScenario::onRender(engine::renderer::RenderContext& context) {
     if (camera == nullptr) {
         return;
     }
+
+    context.setSceneContent(&sceneContent_);
+    selectionPass_.execute(context);
 
     viewportTarget_.bind();
     glViewport(0, 0, width_, height_);
@@ -84,6 +89,7 @@ void MaterialLabScenario::onResize(const int width, const int height) {
     width_ = width > 0 ? width : 1;
     height_ = height > 0 ? height : 1;
     viewportTarget_.resize(width_, height_);
+    selectionPass_.resize(width_, height_);
 }
 
 const std::vector<SceneNodeInfo>& MaterialLabScenario::sceneNodes() const {

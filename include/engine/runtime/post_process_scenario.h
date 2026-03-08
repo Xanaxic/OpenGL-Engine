@@ -3,6 +3,7 @@
 #include "engine/renderer/hdr_scene_buffer.h"
 #include "engine/renderer/passes/bloom_pass.h"
 #include "engine/renderer/passes/final_composite_pass.h"
+#include "engine/renderer/passes/selection_pass.h"
 #include "engine/scene/environment_state.h"
 #include "engine/scene/post_process_content.h"
 #include "engine/runtime/scenario.h"
@@ -39,6 +40,7 @@ private:
     engine::scene::EnvironmentState environmentState_;
     engine::scene::PostProcessContent sceneContent_;
     engine::renderer::HdrSceneBuffer hdrSceneBuffer_;
+    engine::renderer::SelectionPass selectionPass_;
     engine::renderer::BloomPass bloomPass_;
     engine::renderer::FinalCompositePass finalCompositePass_;
     Shader* forwardShader_ = nullptr;
