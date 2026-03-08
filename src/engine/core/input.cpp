@@ -70,12 +70,16 @@ bool Input::isKeyDown(const int key) const {
 }
 
 bool Input::isMouseButtonDown(const int button) const {
+    const bool rawState =
+        button >= 0 && button < static_cast<int>(mouseButtons_.size()) ? mouseButtons_[button] : false;
+
     if (hasImGuiInputState()) {
         const ImGuiIO& io = ImGui::GetIO();
-        return button >= 0 && button < IM_ARRAYSIZE(io.MouseDown) ? io.MouseDown[button] : false;
+        const bool imguiState = button >= 0 && button < IM_ARRAYSIZE(io.MouseDown) ? io.MouseDown[button] : false;
+        return rawState || imguiState;
     }
 
-    return button >= 0 && button < static_cast<int>(mouseButtons_.size()) ? mouseButtons_[button] : false;
+    return rawState;
 }
 
 float Input::mouseX() const {

@@ -1,15 +1,9 @@
 #include "engine/runtime/composite_outdoor_scenario.h"
 
 #include "engine/asset/asset_manager.h"
-#include "engine/core/paths.h"
-#include "engine/renderer/framebuffer.h"
-#include "engine/renderer/primitives.h"
 #include "engine/renderer/render_context.h"
 
 #include "camera.h"
-#include "shader.h"
-
-#include <glad/glad.h>
 
 namespace engine::runtime {
 
@@ -23,39 +17,32 @@ const char* CompositeOutdoorScenario::getName() const {
 
 void CompositeOutdoorScenario::onAttach() {
     environmentState_.forceRecalculate();
-    sceneProbe_.initialize();
+    sceneContent_.initialize(assetManager_);
     environmentRenderer_.initialize(width_, height_);
     sunRenderer_.initialize(width_, height_);
-    sceneProbePass_.initialize(width_, height_);
-    shadowPass_.initialize(width_, height_);
+    gBufferPass_.initialize(width_, height_);
+    cascadeShadowPass_.initialize(2048, 2048);
     ssaoPass_.initialize(width_, height_);
     hdrPass_.initialize(width_, height_);
     bloomPass_.initialize(width_, height_);
-    viewportTarget_.initialize(width_, height_, "CompositeOutdoorViewport");
-
-    compositeShader_ = &assetManager_.loadShader(
-        "pass.final_composite",
-        {
-            engine::core::Paths::shader("passes/fullscreen_quad.vert"),
-            engine::core::Paths::shader("passes/final_composite.frag"),
-            {},
-        });
+    finalCompositePass_.initialize(width_, height_);
 }
 
 void CompositeOutdoorScenario::onDetach() {
-    viewportTarget_.shutdown();
+    finalCompositePass_.shutdown();
     bloomPass_.shutdown();
     hdrPass_.shutdown();
     ssaoPass_.shutdown();
-    shadowPass_.shutdown();
-    sceneProbePass_.shutdown();
+    cascadeShadowPass_.shutdown();
+    gBufferPass_.shutdown();
     sunRenderer_.shutdown();
     environmentRenderer_.shutdown();
-    sceneProbe_.shutdown();
+    sceneContent_.shutdown();
 }
 
 void CompositeOutdoorScenario::onUpdate(const float deltaTime) {
     environmentState_.update(deltaTime);
+    sceneContent_.update(deltaTime);
 }
 
 void CompositeOutdoorScenario::onRender(engine::renderer::RenderContext& context) {
@@ -64,66 +51,71 @@ void CompositeOutdoorScenario::onRender(engine::renderer::RenderContext& context
     }
 
     context.setEnvironmentState(&environmentState_);
-    context.setSceneProbe(&sceneProbe_);
+    context.setSceneContent(&sceneContent_);
 
-    sceneProbePass_.execute(context);
-    shadowPass_.execute(context);
+    gBufferPass_.execute(context);
+    cascadeShadowPass_.execute(context);
     ssaoPass_.execute(context);
     hdrPass_.execute(context);
     bloomPass_.execute(context);
 
     environmentRenderer_.render(*context.camera(), environmentState_);
     sunRenderer_.render(*context.camera(), environmentState_);
-
     context.registerTexture("environment.background", environmentRenderer_.textureId());
     context.registerTexture("environment.sun", sunRenderer_.textureId());
-
-    viewportTarget_.bind();
-    glViewport(0, 0, width_, height_);
-    glDisable(GL_DEPTH_TEST);
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-
-    compositeShader_->use();
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, context.texture("environment.background"));
-    compositeShader_->setInt("uEnvironmentBackground", 0);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, context.texture("environment.sun"));
-    compositeShader_->setInt("uSunOverlay", 1);
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, context.texture("scene.hdr"));
-    compositeShader_->setInt("uSceneHdr", 2);
-    glActiveTexture(GL_TEXTURE3);
-    glBindTexture(GL_TEXTURE_2D, context.texture("bloom.blur"));
-    compositeShader_->setInt("uBloomBlur", 3);
-    compositeShader_->setBool("uEnableHdr", environmentState_.enableHdr);
-    compositeShader_->setBool("uEnableBloom", environmentState_.enableBloom);
-    compositeShader_->setFloat("uExposure", environmentState_.exposure);
-    compositeShader_->setFloat("uBloomStrength", environmentState_.bloomStrength);
-    engine::renderer::Primitives::renderQuad();
-
-    glEnable(GL_DEPTH_TEST);
-    engine::renderer::Framebuffer::bindDefault();
-
-    context.registerTexture("viewport.final", viewportTarget_.textureId());
     context.addDebugView({"Environment Background", environmentRenderer_.textureId()});
     context.addDebugView({"Sun Overlay", sunRenderer_.textureId()});
-    context.addDebugView({"Final Composite", viewportTarget_.textureId()});
-    context.setFinalOutputTexture(viewportTarget_.textureId());
+
+    finalCompositePass_.execute(context);
 }
 
 void CompositeOutdoorScenario::onResize(const int width, const int height) {
     width_ = width > 0 ? width : 1;
     height_ = height > 0 ? height : 1;
-    viewportTarget_.resize(width_, height_);
     environmentRenderer_.resize(width_, height_);
     sunRenderer_.resize(width_, height_);
-    sceneProbePass_.resize(width_, height_);
-    shadowPass_.resize(width_, height_);
+    gBufferPass_.resize(width_, height_);
     ssaoPass_.resize(width_, height_);
     hdrPass_.resize(width_, height_);
     bloomPass_.resize(width_, height_);
+    finalCompositePass_.resize(width_, height_);
+}
+
+const std::vector<SceneNodeInfo>& CompositeOutdoorScenario::sceneNodes() const {
+    return sceneContent_.sceneNodes();
+}
+
+std::vector<InspectorEntry> CompositeOutdoorScenario::inspectorData(const int nodeId) const {
+    return sceneContent_.inspectorData(nodeId);
+}
+
+bool CompositeOutdoorScenario::canEditTransform(const int nodeId) const {
+    return sceneContent_.canEditTransform(nodeId);
+}
+
+bool CompositeOutdoorScenario::getNodeTransform(const int nodeId, engine::scene::Transform& transform) const {
+    return sceneContent_.getNodeTransform(nodeId, transform);
+}
+
+bool CompositeOutdoorScenario::setNodeTransform(const int nodeId, const engine::scene::Transform& transform) {
+    return sceneContent_.setNodeTransform(nodeId, transform);
+}
+
+void CompositeOutdoorScenario::buildControls(ScenarioControlsBuilder& builder) const {
+    builder.addToggle("animate_time", "Animate Time", environmentState_.animateTime);
+    builder.addSliderFloat("time_scale", "Scenario Time Scale", environmentState_.timeScale, 0.0f, 0.10f);
+    builder.addSliderFloat("sun_intensity", "Scenario Sun Intensity", environmentState_.sunIntensity, 0.10f, 3.0f);
+}
+
+void CompositeOutdoorScenario::applyControlChange(const ScenarioControlChange& change) {
+    if (change.id == "animate_time") {
+        environmentState_.animateTime = change.boolValue;
+    } else if (change.id == "time_scale") {
+        environmentState_.timeScale = change.floatValue;
+    } else if (change.id == "sun_intensity") {
+        environmentState_.sunIntensity = change.floatValue;
+        environmentState_.forceRecalculate();
+    }
 }
 
 }  // namespace engine::runtime

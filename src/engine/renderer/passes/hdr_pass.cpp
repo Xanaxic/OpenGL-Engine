@@ -5,6 +5,7 @@
 #include "engine/renderer/framebuffer.h"
 #include "engine/renderer/primitives.h"
 #include "engine/renderer/render_context.h"
+#include "engine/scene/scene_content.h"
 #include "engine/scene/environment_state.h"
 
 #include "camera.h"
@@ -62,17 +63,34 @@ void HdrPass::execute(RenderContext& context) {
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, context.texture("gbuffer.albedo"));
     shader_->setInt("uAlbedo", 2);
-    glActiveTexture(GL_TEXTURE3);
-    glBindTexture(GL_TEXTURE_2D, context.texture("shadow.depth"));
-    shader_->setInt("uShadowMap", 3);
-    glActiveTexture(GL_TEXTURE4);
+
+    for (int index = 0; index < 4; ++index) {
+        glActiveTexture(GL_TEXTURE3 + index);
+        glBindTexture(GL_TEXTURE_2D, context.texture("shadow.cascade" + std::to_string(index)));
+        shader_->setInt("uCascadeShadowMaps[" + std::to_string(index) + "]", 3 + index);
+    }
+
+    glActiveTexture(GL_TEXTURE7);
     glBindTexture(GL_TEXTURE_2D, context.texture("ssao.occlusion"));
-    shader_->setInt("uSsao", 4);
+    shader_->setInt("uSsao", 7);
     shader_->setVec3("uCameraPos", camera->Position);
     shader_->setVec3("uLightDirection", -environmentState->sunDirection);
     shader_->setVec3("uLightColor", environmentState->lightColor);
     shader_->setVec3("uAmbientColor", environmentState->ambientColor);
-    shader_->setMat4("uLightSpaceMatrix", context.lightSpaceMatrix());
+    shader_->setMat4("uView", camera->GetViewMatrix());
+
+    const auto& lightMatrices = context.cascadeLightMatrices();
+    const auto& cascadeSplits = context.cascadeSplitDistances();
+    shader_->setInt("uCascadeCount", static_cast<int>(lightMatrices.size()));
+    for (int index = 0; index < 4; ++index) {
+        if (index < static_cast<int>(lightMatrices.size())) {
+            shader_->setMat4("uLightSpaceMatrices[" + std::to_string(index) + "]", lightMatrices[index]);
+            shader_->setFloat("uCascadeSplits[" + std::to_string(index) + "]", cascadeSplits[index]);
+        } else {
+            shader_->setMat4("uLightSpaceMatrices[" + std::to_string(index) + "]", glm::mat4(1.0f));
+            shader_->setFloat("uCascadeSplits[" + std::to_string(index) + "]", 1000.0f);
+        }
+    }
     Primitives::renderQuad();
 
     Framebuffer::bindDefault();

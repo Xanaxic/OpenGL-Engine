@@ -26,7 +26,7 @@ private:
     int width_ = 1;
     int height_ = 1;
     Shader* shader_ = nullptr;
-    PassIODeclaration io_{{"shadow.depth", "gbuffer.position", "gbuffer.normal", "gbuffer.albedo", "ssao.occlusion"}, {"scene.hdr", "scene.brightness"}};
+    PassIODeclaration io_{{"shadow.cascade0", "shadow.cascade1", "shadow.cascade2", "shadow.cascade3", "gbuffer.position", "gbuffer.normal", "gbuffer.albedo", "ssao.occlusion"}, {"scene.hdr", "scene.brightness"}};
     std::vector<PassDebugView> debugViews_{{"HDR Scene", 0}, {"Brightness", 0}};
 };
 

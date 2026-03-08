@@ -13,14 +13,20 @@ void RenderContext::beginFrame(
     assets_ = assets;
     textures_.clear();
     debugViews_.clear();
-    lightSpaceMatrix_ = glm::mat4(1.0f);
+    cascadeLightMatrices_.clear();
+    cascadeSplitDistances_.clear();
+    cascadeShadowTexture_ = 0;
+    pointShadowTexture_ = 0;
+    pointLightPosition_ = glm::vec3(0.0f);
+    pointShadowFarPlane_ = 25.0f;
+    shadowMode_ = ShadowMode::None;
     finalOutputTexture_ = 0;
 }
 
 void RenderContext::endFrame() {
     camera_ = nullptr;
     assets_ = nullptr;
-    sceneProbe_ = nullptr;
+    sceneContent_ = nullptr;
     environmentState_ = nullptr;
 }
 
@@ -57,12 +63,12 @@ engine::asset::AssetManager* RenderContext::assets() const {
     return assets_;
 }
 
-void RenderContext::setSceneProbe(SceneProbe* sceneProbe) {
-    sceneProbe_ = sceneProbe;
+void RenderContext::setSceneContent(engine::scene::ISceneContent* sceneContent) {
+    sceneContent_ = sceneContent;
 }
 
-SceneProbe* RenderContext::sceneProbe() const {
-    return sceneProbe_;
+engine::scene::ISceneContent* RenderContext::sceneContent() const {
+    return sceneContent_;
 }
 
 void RenderContext::setEnvironmentState(engine::scene::EnvironmentState* environmentState) {
@@ -73,12 +79,51 @@ engine::scene::EnvironmentState* RenderContext::environmentState() const {
     return environmentState_;
 }
 
-void RenderContext::setLightSpaceMatrix(const glm::mat4& lightSpaceMatrix) {
-    lightSpaceMatrix_ = lightSpaceMatrix;
+void RenderContext::setCascadeShadowData(
+    const unsigned int textureId,
+    std::vector<glm::mat4> lightMatrices,
+    std::vector<float> splitDistances) {
+    cascadeShadowTexture_ = textureId;
+    cascadeLightMatrices_ = std::move(lightMatrices);
+    cascadeSplitDistances_ = std::move(splitDistances);
 }
 
-const glm::mat4& RenderContext::lightSpaceMatrix() const {
-    return lightSpaceMatrix_;
+unsigned int RenderContext::cascadeShadowTexture() const {
+    return cascadeShadowTexture_;
+}
+
+const std::vector<glm::mat4>& RenderContext::cascadeLightMatrices() const {
+    return cascadeLightMatrices_;
+}
+
+const std::vector<float>& RenderContext::cascadeSplitDistances() const {
+    return cascadeSplitDistances_;
+}
+
+void RenderContext::setPointShadowData(const unsigned int textureId, const glm::vec3& lightPosition, const float farPlane) {
+    pointShadowTexture_ = textureId;
+    pointLightPosition_ = lightPosition;
+    pointShadowFarPlane_ = farPlane;
+}
+
+unsigned int RenderContext::pointShadowTexture() const {
+    return pointShadowTexture_;
+}
+
+const glm::vec3& RenderContext::pointLightPosition() const {
+    return pointLightPosition_;
+}
+
+float RenderContext::pointShadowFarPlane() const {
+    return pointShadowFarPlane_;
+}
+
+void RenderContext::setShadowMode(const ShadowMode mode) {
+    shadowMode_ = mode;
+}
+
+ShadowMode RenderContext::shadowMode() const {
+    return shadowMode_;
 }
 
 void RenderContext::setFinalOutputTexture(const unsigned int textureId) {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "engine/editor/editor_types.h"
+
 #include <array>
 #include <string>
 
@@ -13,6 +15,9 @@ class ScenarioRegistry;
 
 namespace engine::editor {
 
+class NodeGraphDocument;
+class SequencerModel;
+
 enum class PanelId {
     Viewport,
     SceneHierarchy,
@@ -23,6 +28,8 @@ enum class PanelId {
     Console,
     Profiler,
     RenderDebug,
+    NodeGraph,
+    Sequencer,
 };
 
 class EditorContext {
@@ -68,6 +75,24 @@ public:
     void setSelectedAssetPath(std::string path);
     const std::string& selectedAssetPath() const;
 
+    void setGizmoOperation(GizmoOperation operation);
+    GizmoOperation gizmoOperation() const;
+
+    void setGizmoMode(GizmoMode mode);
+    GizmoMode gizmoMode() const;
+
+    GizmoSnapSettings& gizmoSnap();
+    const GizmoSnapSettings& gizmoSnap() const;
+
+    GridSettings& gridSettings();
+    const GridSettings& gridSettings() const;
+
+    void setNodeGraph(NodeGraphDocument* nodeGraph);
+    NodeGraphDocument* nodeGraph() const;
+
+    void setSequencer(SequencerModel* sequencer);
+    SequencerModel* sequencer() const;
+
     void setFrameStats(float deltaTime, double totalTime);
     float deltaTime() const;
     double totalTime() const;
@@ -95,11 +120,19 @@ private:
     bool showConsole_ = true;
     bool showProfiler_ = true;
     bool showRenderDebug_ = true;
+    bool showNodeGraph_ = true;
+    bool showSequencer_ = true;
 
     bool layoutResetRequested_ = true;
     float topChromeHeight_ = 0.0f;
     int selectedEntityId_ = -1;
     std::string selectedAssetPath_;
+    GizmoOperation gizmoOperation_ = GizmoOperation::Translate;
+    GizmoMode gizmoMode_ = GizmoMode::Local;
+    GizmoSnapSettings gizmoSnap_{};
+    GridSettings gridSettings_{};
+    NodeGraphDocument* nodeGraph_ = nullptr;
+    SequencerModel* sequencer_ = nullptr;
 
     float deltaTime_ = 0.0f;
     double totalTime_ = 0.0;

@@ -1,10 +1,10 @@
-#include "engine/renderer/passes/scene_probe_pass.h"
+#include "engine/renderer/passes/gbuffer_pass.h"
 
 #include "engine/asset/asset_manager.h"
 #include "engine/core/paths.h"
 #include "engine/renderer/framebuffer.h"
 #include "engine/renderer/render_context.h"
-#include "engine/renderer/scene_probe.h"
+#include "engine/scene/scene_content.h"
 
 #include "camera.h"
 #include "shader.h"
@@ -14,26 +14,26 @@
 
 namespace engine::renderer {
 
-const char* SceneProbePass::getName() const {
-    return "SceneProbePass";
+const char* GBufferPass::getName() const {
+    return "GBufferPass";
 }
 
-void SceneProbePass::initialize(const int width, const int height) {
+void GBufferPass::initialize(const int width, const int height) {
     width_ = width;
     height_ = height;
     rebuild();
 }
 
-void SceneProbePass::resize(const int width, const int height) {
+void GBufferPass::resize(const int width, const int height) {
     width_ = width;
     height_ = height;
     rebuild();
 }
 
-void SceneProbePass::execute(RenderContext& context) {
+void GBufferPass::execute(RenderContext& context) {
     if (shader_ == nullptr) {
         shader_ = &context.assets()->loadShader(
-            "pass.scene_probe",
+            "pass.gbuffer",
             {
                 engine::core::Paths::shader("passes/scene_probe_gbuffer.vert"),
                 engine::core::Paths::shader("passes/scene_probe_gbuffer.frag"),
@@ -41,8 +41,9 @@ void SceneProbePass::execute(RenderContext& context) {
             });
     }
 
-    auto* probe = context.sceneProbe();
-    if (probe == nullptr || context.camera() == nullptr) {
+    auto* sceneContent = context.sceneContent();
+    auto* camera = context.camera();
+    if (sceneContent == nullptr || camera == nullptr) {
         return;
     }
 
@@ -52,16 +53,15 @@ void SceneProbePass::execute(RenderContext& context) {
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     const glm::mat4 projection = glm::perspective(
-        glm::radians(context.camera()->Zoom),
+        glm::radians(camera->Zoom),
         static_cast<float>(width_) / static_cast<float>(height_),
         0.1f,
-        100.0f);
-    const glm::mat4 view = context.camera()->GetViewMatrix();
+        120.0f);
 
     shader_->use();
     shader_->setMat4("uProjection", projection);
-    shader_->setMat4("uView", view);
-    probe->render(*shader_);
+    shader_->setMat4("uView", camera->GetViewMatrix());
+    sceneContent->render(engine::scene::SceneRenderMode::GBuffer, *shader_);
 
     Framebuffer::bindDefault();
 
@@ -77,15 +77,15 @@ void SceneProbePass::execute(RenderContext& context) {
     context.addDebugView(debugViews_[2]);
 }
 
-const PassIODeclaration& SceneProbePass::getIODeclaration() const {
+const PassIODeclaration& GBufferPass::getIODeclaration() const {
     return io_;
 }
 
-const std::vector<PassDebugView>& SceneProbePass::getDebugViews() const {
+const std::vector<PassDebugView>& GBufferPass::getDebugViews() const {
     return debugViews_;
 }
 
-void SceneProbePass::shutdown() {
+void GBufferPass::shutdown() {
     if (positionTexture_ != 0) {
         glDeleteTextures(1, &positionTexture_);
         positionTexture_ = 0;
@@ -108,19 +108,7 @@ void SceneProbePass::shutdown() {
     }
 }
 
-unsigned int SceneProbePass::positionTexture() const {
-    return positionTexture_;
-}
-
-unsigned int SceneProbePass::normalTexture() const {
-    return normalTexture_;
-}
-
-unsigned int SceneProbePass::albedoTexture() const {
-    return albedoTexture_;
-}
-
-void SceneProbePass::rebuild() {
+void GBufferPass::rebuild() {
     shutdown();
 
     glGenFramebuffers(1, &framebuffer_);

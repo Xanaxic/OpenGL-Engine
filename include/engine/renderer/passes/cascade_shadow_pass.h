@@ -2,11 +2,16 @@
 
 #include "engine/renderer/render_pass.h"
 
+#include <glm/mat4x4.hpp>
+
+#include <array>
+#include <vector>
+
 class Shader;
 
 namespace engine::renderer {
 
-class SceneProbePass : public IRenderPass {
+class CascadeShadowPass : public IRenderPass {
 public:
     const char* getName() const override;
     void initialize(int width, int height) override;
@@ -16,26 +21,22 @@ public:
     const std::vector<PassDebugView>& getDebugViews() const override;
     void shutdown() override;
 
-    unsigned int positionTexture() const;
-    unsigned int normalTexture() const;
-    unsigned int albedoTexture() const;
-
 private:
     void rebuild();
 
+    static constexpr int kCascadeCount = 4;
+
     unsigned int framebuffer_ = 0;
-    unsigned int positionTexture_ = 0;
-    unsigned int normalTexture_ = 0;
-    unsigned int albedoTexture_ = 0;
-    unsigned int depthRenderbuffer_ = 0;
-    int width_ = 1;
-    int height_ = 1;
+    std::array<unsigned int, kCascadeCount> depthTextures_{};
+    int width_ = 2048;
+    int height_ = 2048;
     Shader* shader_ = nullptr;
-    PassIODeclaration io_{{}, {"gbuffer.position", "gbuffer.normal", "gbuffer.albedo"}};
+    PassIODeclaration io_{{}, {"shadow.cascade0", "shadow.cascade1", "shadow.cascade2", "shadow.cascade3"}};
     std::vector<PassDebugView> debugViews_{
-        {"GBuffer Position", 0},
-        {"GBuffer Normal", 0},
-        {"GBuffer Albedo", 0},
+        {"Cascade 0", 0},
+        {"Cascade 1", 0},
+        {"Cascade 2", 0},
+        {"Cascade 3", 0},
     };
 };
 

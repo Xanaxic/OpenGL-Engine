@@ -35,6 +35,11 @@ void EnvironmentRenderer::render(const Camera& camera, const engine::scene::Envi
 
     ensureResourcesLoaded();
 
+    const GLboolean cullFaceEnabled = glIsEnabled(GL_CULL_FACE);
+    if (cullFaceEnabled == GL_TRUE) {
+        glDisable(GL_CULL_FACE);
+    }
+
     target_.bind();
     glViewport(0, 0, target_.width(), target_.height());
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -66,6 +71,9 @@ void EnvironmentRenderer::render(const Camera& camera, const engine::scene::Envi
 
     glDepthMask(GL_TRUE);
     glDepthFunc(GL_LESS);
+    if (cullFaceEnabled == GL_TRUE) {
+        glEnable(GL_CULL_FACE);
+    }
     Framebuffer::bindDefault();
 }
 

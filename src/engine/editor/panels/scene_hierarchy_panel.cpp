@@ -1,6 +1,8 @@
 #include "engine/editor/panels/scene_hierarchy_panel.h"
 
 #include "engine/editor/editor_context.h"
+#include "engine/runtime/scenario.h"
+#include "engine/runtime/scenario_registry.h"
 
 #include <ImGui/imgui.h>
 
@@ -20,31 +22,41 @@ void SceneHierarchyPanel::render(EditorContext& context) {
         return;
     }
 
-    struct SceneNode {
-        int id;
-        const char* label;
-    };
-
-    static const SceneNode nodes[] = {
-        {1, "Camera"},
-        {2, "Lights"},
-        {3, "Skybox / Environment"},
-        {4, "Static Models"},
-        {5, "Transparent Objects"},
-        {6, "Debug Helpers"},
-    };
-
-    ImGui::TextUnformatted("Current Scene");
-    ImGui::Separator();
-    for (const SceneNode& node : nodes) {
-        const bool selected = context.selectedEntityId() == node.id;
-        if (ImGui::Selectable(node.label, selected)) {
-            context.setSelectedEntityId(node.id);
-        }
+    const engine::runtime::IScenario* activeScenario = nullptr;
+    if (auto* registry = context.scenarioRegistry(); registry != nullptr) {
+        activeScenario = registry->activeScenario();
     }
 
+    if (activeScenario == nullptr) {
+        ImGui::TextUnformatted("No active scenario.");
+        ImGui::End();
+        return;
+    }
+
+    ImGui::Text("Current Scene: %s", activeScenario->getName());
     ImGui::Separator();
-    ImGui::TextUnformatted("Scenario-backed object data will replace these placeholders.");
+
+    const auto& nodes = activeScenario->sceneNodes();
+    if (nodes.empty()) {
+        ImGui::TextUnformatted("This scenario does not expose scene nodes.");
+        ImGui::End();
+        return;
+    }
+
+    for (const auto& node : nodes) {
+        const bool selected = context.selectedEntityId() == node.id;
+        if (ImGui::Selectable(node.label.c_str(), selected)) {
+            context.setSelectedEntityId(node.id);
+        }
+        if (node.editableTransform) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("[editable]");
+        }
+        if (!node.description.empty()) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("- %s", node.description.c_str());
+        }
+    }
     ImGui::End();
 }
 

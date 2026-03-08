@@ -93,6 +93,10 @@ bool* EditorContext::panelVisibility(const PanelId panelId) {
             return &showProfiler_;
         case PanelId::RenderDebug:
             return &showRenderDebug_;
+        case PanelId::NodeGraph:
+            return &showNodeGraph_;
+        case PanelId::Sequencer:
+            return &showSequencer_;
     }
 
     return nullptr;
@@ -118,6 +122,10 @@ bool EditorContext::isPanelVisible(const PanelId panelId) const {
             return showProfiler_;
         case PanelId::RenderDebug:
             return showRenderDebug_;
+        case PanelId::NodeGraph:
+            return showNodeGraph_;
+        case PanelId::Sequencer:
+            return showSequencer_;
     }
 
     return false;
@@ -157,6 +165,54 @@ void EditorContext::setSelectedAssetPath(std::string path) {
 
 const std::string& EditorContext::selectedAssetPath() const {
     return selectedAssetPath_;
+}
+
+void EditorContext::setGizmoOperation(const GizmoOperation operation) {
+    gizmoOperation_ = operation;
+}
+
+GizmoOperation EditorContext::gizmoOperation() const {
+    return gizmoOperation_;
+}
+
+void EditorContext::setGizmoMode(const GizmoMode mode) {
+    gizmoMode_ = mode;
+}
+
+GizmoMode EditorContext::gizmoMode() const {
+    return gizmoMode_;
+}
+
+GizmoSnapSettings& EditorContext::gizmoSnap() {
+    return gizmoSnap_;
+}
+
+const GizmoSnapSettings& EditorContext::gizmoSnap() const {
+    return gizmoSnap_;
+}
+
+GridSettings& EditorContext::gridSettings() {
+    return gridSettings_;
+}
+
+const GridSettings& EditorContext::gridSettings() const {
+    return gridSettings_;
+}
+
+void EditorContext::setNodeGraph(NodeGraphDocument* nodeGraph) {
+    nodeGraph_ = nodeGraph;
+}
+
+NodeGraphDocument* EditorContext::nodeGraph() const {
+    return nodeGraph_;
+}
+
+void EditorContext::setSequencer(SequencerModel* sequencer) {
+    sequencer_ = sequencer;
+}
+
+SequencerModel* EditorContext::sequencer() const {
+    return sequencer_;
 }
 
 void EditorContext::setFrameStats(const float deltaTime, const double totalTime) {

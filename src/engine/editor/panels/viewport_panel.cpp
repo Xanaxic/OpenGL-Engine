@@ -5,6 +5,8 @@
 
 #include <ImGui/imgui.h>
 
+#include <string>
+
 namespace engine::editor {
 
 const char* ViewportPanel::name() const {
@@ -51,15 +53,41 @@ void ViewportPanel::render(EditorContext& context) {
             ImVec2(0.0f, 1.0f),
             ImVec2(1.0f, 0.0f));
 
-        ImGui::SetCursorPos(ImVec2(12.0f, 12.0f));
-        ImGui::BeginChild("ViewportOverlay", ImVec2(220.0f, 52.0f), true, ImGuiWindowFlags_NoScrollbar);
         const bool usingMonoFont = theme::pushMonospaceFont();
-        ImGui::Text("Resolution: %d x %d", viewportWidth, viewportHeight);
-        ImGui::Text("Input: %s", context.viewportFocused() || context.viewportHovered() ? "viewport" : "editor");
+        const ImVec2 imageMin = ImGui::GetItemRectMin();
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+        const ImVec2 overlayMin(imageMin.x + 12.0f, imageMin.y + 12.0f);
+        const ImVec2 overlayMax(overlayMin.x + 220.0f, overlayMin.y + 52.0f);
+
+        drawList->AddRectFilled(
+            overlayMin,
+            overlayMax,
+            IM_COL32(14, 18, 24, 230),
+            6.0f);
+        drawList->AddRect(
+            overlayMin,
+            overlayMax,
+            IM_COL32(74, 90, 118, 180),
+            6.0f);
+
+        const ImVec2 textStart(overlayMin.x + 10.0f, overlayMin.y + 8.0f);
+        drawList->AddText(
+            ImGui::GetFont(),
+            ImGui::GetFontSize(),
+            textStart,
+            IM_COL32(222, 228, 236, 255),
+            ("Resolution: " + std::to_string(viewportWidth) + " x " + std::to_string(viewportHeight)).c_str());
+        drawList->AddText(
+            ImGui::GetFont(),
+            ImGui::GetFontSize(),
+            ImVec2(textStart.x, textStart.y + ImGui::GetFontSize() + 4.0f),
+            IM_COL32(222, 228, 236, 255),
+            (std::string("Input: ") +
+             (context.viewportFocused() || context.viewportHovered() ? "viewport" : "editor"))
+                .c_str());
         if (usingMonoFont) {
             theme::popFont();
         }
-        ImGui::EndChild();
     } else {
         ImGui::TextUnformatted("No viewport output yet.");
     }

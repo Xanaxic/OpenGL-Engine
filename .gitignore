@@ -71,19 +71,30 @@ Desktop.ini
 ._*
 
 # ============================================================
-# 资产目录（二进制大文件，~421 MB / 662 个文件，不入库）
+# 资产目录（二进制大文件，不入库）
 # 若需要版本管理，请改用 Git LFS：
-#   git lfs track "res/**"
+#   git lfs track "assets/models/**"
+#   git lfs track "assets/textures/**"
 # ============================================================
+# 旧路径（保留兼容，防止意外签入）
 /res/
+
+# 重构后的新路径：模型与贴图均为大型二进制文件
+/assets/models/
+/assets/textures/
 
 # ============================================================
 # 说明：以下内容【刻意保留追踪】
 # ============================================================
-# lib/assimp-vc143-mt.lib   — MSVC 静态导入库，链接必需
-# lib/glfw3.lib             — GLFW 静态库，链接必需
-# assimp-vc143-mt.dll       — 运行时 DLL，程序启动必需
-# include/                  — 所有第三方头文件（assimp/glad/glm/ImGui/GLFW）
-# src/shaders/              — GLSL shader 源文件
-# .vscode/launch.json       — 调试启动配置
-# .github/                  — CI / GitHub 配置
+# lib/assimp-vc143-mt.lib      — MSVC 静态导入库，链接必需
+# lib/glfw3.lib                — GLFW 静态库，链接必需
+# assimp-vc143-mt.dll          — 运行时 DLL，程序启动必需
+# include/                     — 所有第三方头文件（assimp/glad/glm/ImGui/GLFW）
+# include/vendor/              — 新增第三方头文件（ImGuizmo/imgui_node_editor）
+# assets/shaders/              — GLSL shader 源文件（重构后迁移自 src/shaders/）
+# assets/fonts/                — 字体文件
+# assets/materials/            — 材质配置文件
+# assets/scenes/               — 场景配置文件
+# src/engine/                  — 引擎 C++ 源码（重构后新增模块）
+# .vscode/launch.json          — 调试启动配置
+# .github/                     — CI / GitHub 配置

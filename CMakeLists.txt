@@ -20,6 +20,13 @@ file(GLOB_RECURSE ENGINE_SOURCES CONFIGURE_DEPENDS
 file(GLOB IMGUI_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/include/ImGui/imgui*.cpp")
 
+list(REMOVE_ITEM ENGINE_SOURCES
+    "${CMAKE_SOURCE_DIR}/src/engine/editor/node_graph_document.cpp"
+    "${CMAKE_SOURCE_DIR}/src/engine/editor/sequencer_model.cpp"
+    "${CMAKE_SOURCE_DIR}/src/engine/editor/viewport_compositor.cpp"
+    "${CMAKE_SOURCE_DIR}/src/engine/editor/panels/node_graph_panel.cpp"
+    "${CMAKE_SOURCE_DIR}/src/engine/editor/panels/sequencer_panel.cpp")
+
 set(APP_SOURCES
     src/main.cpp
     src/camera.cpp
@@ -39,6 +46,9 @@ add_executable(OpenGLEngine
 
 target_include_directories(OpenGLEngine PRIVATE
     ${INCLUDE_DIR}
+    ${INCLUDE_DIR}/ImGui
+    ${INCLUDE_DIR}/vendor/ImGuizmo
+    ${INCLUDE_DIR}/vendor/imgui_node_editor
     ${OPENGL_INCLUDE_DIRS}
 )
 

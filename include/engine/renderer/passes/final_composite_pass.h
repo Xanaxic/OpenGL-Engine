@@ -1,12 +1,13 @@
 #pragma once
 
 #include "engine/renderer/render_pass.h"
+#include "engine/renderer/render_target.h"
 
 class Shader;
 
 namespace engine::renderer {
 
-class ShadowPass : public IRenderPass {
+class FinalCompositePass : public IRenderPass {
 public:
     const char* getName() const override;
     void initialize(int width, int height) override;
@@ -16,16 +17,20 @@ public:
     const std::vector<PassDebugView>& getDebugViews() const override;
     void shutdown() override;
 
-private:
-    void rebuild();
+    unsigned int textureId() const;
 
-    unsigned int framebuffer_ = 0;
-    unsigned int depthTexture_ = 0;
-    int width_ = 1;
-    int height_ = 1;
+private:
+    void ensureFallbackTextures();
+
+    RenderTarget target_;
     Shader* shader_ = nullptr;
-    PassIODeclaration io_{{}, {"shadow.depth"}};
-    std::vector<PassDebugView> debugViews_{{"Shadow Depth", 0}};
+    unsigned int blackTexture_ = 0;
+    unsigned int transparentTexture_ = 0;
+    PassIODeclaration io_{
+        {"environment.background", "environment.sun", "scene.hdr", "bloom.blur"},
+        {"viewport.final"},
+    };
+    std::vector<PassDebugView> debugViews_{{"Final Composite", 0}};
 };
 
 }  // namespace engine::renderer

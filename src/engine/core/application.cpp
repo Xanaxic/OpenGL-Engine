@@ -180,9 +180,9 @@ void Application::initialize() {
     panelRegistry_.add(std::make_unique<engine::editor::RenderDebugPanel>());
 
     scenarioRegistry_.add(std::make_unique<engine::runtime::CompositeOutdoorScenario>(assetManager_));
-    scenarioRegistry_.add(std::make_unique<engine::runtime::MaterialLabScenario>());
-    scenarioRegistry_.add(std::make_unique<engine::runtime::ShadowScenario>());
-    scenarioRegistry_.add(std::make_unique<engine::runtime::PostProcessScenario>());
+    scenarioRegistry_.add(std::make_unique<engine::runtime::MaterialLabScenario>(assetManager_));
+    scenarioRegistry_.add(std::make_unique<engine::runtime::ShadowScenario>(assetManager_));
+    scenarioRegistry_.add(std::make_unique<engine::runtime::PostProcessScenario>(assetManager_));
     scenarioRegistry_.initialize();
 
     window_.setResizeCallback([this](const int width, const int height) { handleResize(width, height); });
@@ -294,17 +294,31 @@ void Application::handleResize(const int width, const int height) {
 }
 
 void Application::routeSceneInput() {
-    ImGuiIO& io = ImGui::GetIO();
+    auto setCursorModeForWindow = [](GLFWwindow* targetWindow, const int cursorMode) {
+        if (targetWindow == nullptr) {
+            return;
+        }
+
+        glfwSetInputMode(targetWindow, GLFW_CURSOR, cursorMode);
+        if (glfwRawMouseMotionSupported()) {
+            glfwSetInputMode(
+                targetWindow,
+                GLFW_RAW_MOUSE_MOTION,
+                cursorMode == GLFW_CURSOR_DISABLED ? GLFW_TRUE : GLFW_FALSE);
+        }
+    };
+
     const bool viewportActive =
         editorContext_.isPanelVisible(engine::editor::PanelId::Viewport) &&
         (editorContext_.viewportHovered() || editorContext_.viewportFocused());
-    const bool wantsEditorInput = io.WantCaptureMouse || io.WantCaptureKeyboard;
-    const bool enableSceneInput =
-        viewportActive &&
-        !wantsEditorInput &&
-        input_.isMouseButtonDown(GLFW_MOUSE_BUTTON_RIGHT);
+    const bool rightMouseDown = input_.isMouseButtonDown(GLFW_MOUSE_BUTTON_RIGHT);
+    const bool continueSceneInput =
+        input_.isSceneInputEnabled() &&
+        rightMouseDown &&
+        activeSceneInputWindow_ != nullptr;
+    const bool enableSceneInput = continueSceneInput || (viewportActive && rightMouseDown);
 
-    auto restoreCursor = [this](GLFWwindow* targetWindow) {
+    auto restoreCursor = [this, &setCursorModeForWindow](GLFWwindow* targetWindow) {
         if (targetWindow == nullptr) {
             return;
         }
@@ -315,15 +329,19 @@ void Application::routeSceneInput() {
         }
 
         if (ImGui::FindViewportByPlatformHandle(targetWindow) != nullptr) {
-            glfwSetInputMode(targetWindow, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+            setCursorModeForWindow(targetWindow, GLFW_CURSOR_NORMAL);
         }
     };
 
     GLFWwindow* targetWindow = nullptr;
     if (enableSceneInput) {
-        targetWindow = static_cast<GLFWwindow*>(editorContext_.viewportPlatformHandle());
-        if (targetWindow == nullptr || ImGui::FindViewportByPlatformHandle(targetWindow) == nullptr) {
-            targetWindow = window_.nativeHandle();
+        if (continueSceneInput) {
+            targetWindow = activeSceneInputWindow_;
+        } else {
+            targetWindow = static_cast<GLFWwindow*>(editorContext_.viewportPlatformHandle());
+            if (targetWindow == nullptr || ImGui::FindViewportByPlatformHandle(targetWindow) == nullptr) {
+                targetWindow = window_.nativeHandle();
+            }
         }
     }
 
@@ -331,20 +349,31 @@ void Application::routeSceneInput() {
         restoreCursor(activeSceneInputWindow_);
     }
 
+    const bool sceneInputChanged = input_.isSceneInputEnabled() != enableSceneInput;
     input_.setSceneInputEnabled(enableSceneInput);
     cameraController_.setEnabled(enableSceneInput);
 
     if (!enableSceneInput) {
         window_.setCursorMode(CursorMode::Normal);
+        if (activeSceneInputWindow_ != nullptr) {
+            restoreCursor(activeSceneInputWindow_);
+        }
+        if (sceneInputChanged) {
+            input_.resetPointerState();
+        }
         activeSceneInputWindow_ = nullptr;
         return;
+    }
+
+    if (sceneInputChanged) {
+        input_.resetPointerState();
     }
 
     if (targetWindow == window_.nativeHandle()) {
         window_.setCursorMode(CursorMode::Disabled);
     } else {
         window_.setCursorMode(CursorMode::Normal);
-        glfwSetInputMode(targetWindow, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+        setCursorModeForWindow(targetWindow, GLFW_CURSOR_DISABLED);
     }
 
     activeSceneInputWindow_ = targetWindow;
@@ -420,7 +449,7 @@ void Application::renderDockSpaceRoot() {
 
         ImGuiID bottomRightNode = 0;
         ImGuiID bottomLeftNode = 0;
-        ImGui::DockBuilderSplitNode(bottomNode, ImGuiDir_Right, 0.40f, &bottomRightNode, &bottomLeftNode);
+        ImGui::DockBuilderSplitNode(bottomNode, ImGuiDir_Right, 0.46f, &bottomRightNode, &bottomLeftNode);
 
         ImGui::DockBuilderDockWindow("Viewport", centerNode);
         ImGui::DockBuilderDockWindow("Scene Hierarchy", leftNode);
@@ -431,6 +460,8 @@ void Application::renderDockSpaceRoot() {
         ImGui::DockBuilderDockWindow("Console", bottomLeftNode);
         ImGui::DockBuilderDockWindow("Profiler", bottomLeftNode);
         ImGui::DockBuilderDockWindow("Render Debug", bottomRightNode);
+        ImGui::DockBuilderDockWindow("Node Graph", bottomRightNode);
+        ImGui::DockBuilderDockWindow("Sequencer", bottomRightNode);
         ImGui::DockBuilderFinish(dockspaceId);
     }
 

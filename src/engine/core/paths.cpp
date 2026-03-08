@@ -13,6 +13,10 @@ std::filesystem::path Paths::projectRoot() {
 }
 
 std::filesystem::path Paths::assetsRoot() {
+    const std::filesystem::path runtimeAssets = std::filesystem::current_path() / "assets";
+    if (std::filesystem::exists(runtimeAssets)) {
+        return runtimeAssets;
+    }
     return projectRoot() / "assets";
 }
 
@@ -49,6 +53,11 @@ std::filesystem::path Paths::resolveAssetPath(
     const std::filesystem::path& legacy) {
     if (std::filesystem::exists(primary)) {
         return primary;
+    }
+
+    const std::filesystem::path runtimeCandidate = std::filesystem::current_path() / "assets" / primary.lexically_relative(assetsRoot());
+    if (std::filesystem::exists(runtimeCandidate)) {
+        return runtimeCandidate;
     }
 
     return legacy;
