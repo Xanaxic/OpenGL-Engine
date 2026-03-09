@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.21)
 project(OpenGLEnginePrototype LANGUAGES C CXX)
 
+if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+    message(FATAL_ERROR
+        "OpenGLEngine requires a 64-bit build because the bundled GLFW and Assimp libraries in lib/ are x64. Reconfigure CMake with an x64 generator platform or preset.")
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
