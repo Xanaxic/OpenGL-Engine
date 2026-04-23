@@ -28,6 +28,11 @@ void OceanScenario::onAttach() {
     environmentState_.ambientStrength = 0.18f;
     environmentState_.sunIntensity    = 1.4f;
 
+    // Keep ocean animation visibly active on attach.
+    oceanContent_.waveAmplitude = 5.0f;
+    oceanContent_.waveOmega     = 0.08f;
+    oceanContent_.wavePhi       = 2.2f;
+
     oceanContent_.initialize(assetManager_);
     environmentRenderer_.initialize(width_, height_);
     sunRenderer_.initialize(width_, height_);
@@ -147,7 +152,9 @@ void OceanScenario::buildControls(ScenarioControlsBuilder& builder) const {
     builder.addToggle("animate_time",  "Animate Time",       environmentState_.animateTime);
     builder.addSliderFloat("time_scale",    "Time Scale",         environmentState_.timeScale,    0.0f, 0.1f);
     builder.addSliderFloat("sun_intensity", "Sun Intensity",      environmentState_.sunIntensity, 0.1f, 4.0f);
-    builder.addSliderFloat("tess_level",    "Tessellation Level", oceanContent_.tessLevel,        1.0f, 64.0f);
+    builder.addSliderFloat("wave_amp",      "Wave Amplitude",     oceanContent_.waveAmplitude,    0.0f, 8.0f);
+    builder.addSliderFloat("wave_omega",    "Wave Omega",         oceanContent_.waveOmega,        0.005f, 0.20f);
+    builder.addSliderFloat("wave_phi",      "Wave Phi",           oceanContent_.wavePhi,          0.0f, 4.0f);
 }
 
 void OceanScenario::applyControlChange(const ScenarioControlChange& change) {
@@ -157,8 +164,12 @@ void OceanScenario::applyControlChange(const ScenarioControlChange& change) {
         environmentState_.timeScale = change.floatValue;
     } else if (change.id == "sun_intensity") {
         environmentState_.sunIntensity = change.floatValue;
-    } else if (change.id == "tess_level") {
-        oceanContent_.tessLevel = change.floatValue;
+    } else if (change.id == "wave_amp") {
+        oceanContent_.waveAmplitude = change.floatValue;
+    } else if (change.id == "wave_omega") {
+        oceanContent_.waveOmega = change.floatValue;
+    } else if (change.id == "wave_phi") {
+        oceanContent_.wavePhi = change.floatValue;
     }
 }
 

@@ -7,16 +7,13 @@
 
 namespace engine::scene {
 
-// Tessellated flat-grid ocean mesh.
-// Subdivide into NxN quad patches; tessellation levels are driven by uTessLevel.
-// Designed as the geometry scaffold for an FFT-based ocean simulation —
-// displace vertices in ocean.tese once the FFT pipeline is ready.
+// Vertex-displaced ocean mesh.
+// Builds a dense XZ grid and applies wave displacement in ocean.vert.
 class OceanSceneContent : public ISceneContent {
 public:
     // Configurable at construction time.
     static constexpr int   kDefaultGridN    = 64;
     static constexpr float kDefaultSize     = 512.0f;
-    static constexpr float kDefaultTessLevel = 32.0f;
 
     void initialize(engine::asset::AssetManager& assetManager) override;
     void shutdown() override;
@@ -38,7 +35,10 @@ public:
     // Direct draw call used by OceanScenario — bypasses the ISceneContent shader routing.
     void renderOcean() const;
 
-    float tessLevel = kDefaultTessLevel;
+    // f(x, t) = waveAmplitude * sin(x * waveOmega + t * wavePhi)
+    float waveAmplitude = 5.0f;
+    float waveOmega     = 0.08f;
+    float wavePhi       = 2.2f;
 
 private:
     void buildMesh();

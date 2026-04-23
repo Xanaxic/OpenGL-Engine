@@ -53,22 +53,16 @@ unsigned int compileStage(const std::filesystem::path& path, GLenum type) {
     return id;
 }
 
-unsigned int buildTessProgram() {
+unsigned int buildOceanProgram() {
     const auto vert = engine::core::Paths::shader("scene/ocean.vert");
-    const auto tesc = engine::core::Paths::shader("scene/ocean.tesc");
-    const auto tese = engine::core::Paths::shader("scene/ocean.tese");
     const auto frag = engine::core::Paths::shader("scene/ocean.frag");
 
-    const unsigned int vs  = compileStage(vert, GL_VERTEX_SHADER);
-    const unsigned int tcs = compileStage(tesc, GL_TESS_CONTROL_SHADER);
-    const unsigned int tes = compileStage(tese, GL_TESS_EVALUATION_SHADER);
-    const unsigned int fs  = compileStage(frag, GL_FRAGMENT_SHADER);
+    const unsigned int vs = compileStage(vert, GL_VERTEX_SHADER);
+    const unsigned int fs = compileStage(frag, GL_FRAGMENT_SHADER);
 
     unsigned int prog = glCreateProgram();
-    if (vs)  glAttachShader(prog, vs);
-    if (tcs) glAttachShader(prog, tcs);
-    if (tes) glAttachShader(prog, tes);
-    if (fs)  glAttachShader(prog, fs);
+    if (vs) glAttachShader(prog, vs);
+    if (fs) glAttachShader(prog, fs);
     glLinkProgram(prog);
 
     int ok = 0;
@@ -80,10 +74,8 @@ unsigned int buildTessProgram() {
     }
 
     // Shaders are linked; delete stage objects.
-    if (vs)  glDeleteShader(vs);
-    if (tcs) glDeleteShader(tcs);
-    if (tes) glDeleteShader(tes);
-    if (fs)  glDeleteShader(fs);
+    if (vs) glDeleteShader(vs);
+    if (fs) glDeleteShader(fs);
 
     return prog;
 }
@@ -105,7 +97,7 @@ void OceanSceneContent::initialize(engine::asset::AssetManager& /*assetManager*/
         {1, "Camera",             "Fly camera",                   false},
         {2, "Directional Sun",    "Day-night lighting rig",       false},
         {3, "Skybox / Environment","Blended cubemap background",  false},
-        {10, "Ocean Plane",       "Tessellated grid — FFT ready", false},
+        {10, "Ocean Plane",       "Vertex-displaced sine ocean",  false},
     };
 
     initialized_ = true;
@@ -149,14 +141,15 @@ void OceanSceneContent::renderOcean() const {
     glUniform3fv(glGetUniformLocation(program_, "uAmbientColor"), 1, glm::value_ptr(ambientColor_));
     glUniform3fv(glGetUniformLocation(program_, "uCameraPos"),    1, glm::value_ptr(cameraPos_));
 
-    // Tessellation + animation
-    glUniform1f(glGetUniformLocation(program_, "uTessLevel"), tessLevel);
-    glUniform1f(glGetUniformLocation(program_, "uTime"),      time_);
+    // Vertex-wave animation
+    glUniform1f(glGetUniformLocation(program_, "uTime"),           time_);
+    glUniform1f(glGetUniformLocation(program_, "uWaveAmplitude"),  waveAmplitude);
+    glUniform1f(glGetUniformLocation(program_, "uWaveOmega"),      waveOmega);
+    glUniform1f(glGetUniformLocation(program_, "uWavePhi"),        wavePhi);
 
     // Draw
-    glPatchParameteri(GL_PATCH_VERTICES, 4);
     glBindVertexArray(vao_);
-    glDrawElements(GL_PATCHES, indexCount_, GL_UNSIGNED_INT, nullptr);
+    glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, nullptr);
     glBindVertexArray(0);
 
     glUseProgram(0);
@@ -173,10 +166,12 @@ const std::vector<engine::runtime::SceneNodeInfo>& OceanSceneContent::sceneNodes
 std::vector<engine::runtime::InspectorEntry> OceanSceneContent::inspectorData(int nodeId) const {
     if (nodeId == 10) {
         return {
-            {"Type",       "Tessellated grid (GL_PATCHES)"},
-            {"Grid",       std::to_string(kDefaultGridN) + " x " + std::to_string(kDefaultGridN) + " patches"},
+            {"Type",       "Vertex-displaced grid (GL_TRIANGLES)"},
+            {"Grid",       std::to_string(kDefaultGridN) + " x " + std::to_string(kDefaultGridN) + " cells"},
             {"World size", std::to_string(static_cast<int>(kDefaultSize)) + " x " + std::to_string(static_cast<int>(kDefaultSize)) + " units"},
-            {"Tess level", std::to_string(static_cast<int>(tessLevel))},
+            {"Wave amp",   std::to_string(waveAmplitude)},
+            {"Wave omega", std::to_string(waveOmega)},
+            {"Wave phi",   std::to_string(wavePhi)},
         };
     }
     return {};
@@ -223,19 +218,21 @@ void OceanSceneContent::buildMesh() {
         }
     }
 
-    // Build N*N quad patches, 4 indices each.
-    // Ordering per patch:  p0(BL), p1(BR), p2(TR), p3(TL)
-    // Matches the bilinear mix in ocean.tese.
+    // Build N*N cells, 2 triangles per cell.
     std::vector<unsigned int> indices;
-    indices.reserve(static_cast<size_t>(N * N * 4));
+    indices.reserve(static_cast<size_t>(N * N * 6));
     for (int row = 0; row < N; ++row) {
         for (int col = 0; col < N; ++col) {
             const unsigned int p0 =  row      * (N + 1) + col;
             const unsigned int p1 =  row      * (N + 1) + col + 1;
             const unsigned int p2 = (row + 1) * (N + 1) + col + 1;
             const unsigned int p3 = (row + 1) * (N + 1) + col;
+
             indices.push_back(p0);
             indices.push_back(p1);
+            indices.push_back(p2);
+
+            indices.push_back(p0);
             indices.push_back(p2);
             indices.push_back(p3);
         }
@@ -267,7 +264,7 @@ void OceanSceneContent::buildMesh() {
 }
 
 void OceanSceneContent::buildProgram() {
-    program_ = buildTessProgram();
+    program_ = buildOceanProgram();
 }
 
 }  // namespace engine::scene
