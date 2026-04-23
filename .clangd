@@ -1,0 +1,10 @@
+CompileFlags:
+  Add:
+    - -Id:/project/OpenGL-Engine/include
+    - -Id:/project/OpenGL-Engine/include/ImGui
+    - -std=c++17
+    - -D_CRT_SECURE_NO_WARNINGS
+    - -DEDITOR_ENABLE_GIZMO=0
+    - -DEDITOR_ENABLE_GRID=0
+    - -DEDITOR_ENABLE_SEQUENCER=0
+    - -DEDITOR_ENABLE_NODE_GRAPH=0
