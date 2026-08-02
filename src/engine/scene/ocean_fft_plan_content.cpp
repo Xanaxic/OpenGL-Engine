@@ -11,6 +11,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <cmath>
 
 namespace engine::scene {
 
@@ -54,14 +55,20 @@ unsigned int compileStage(const std::filesystem::path& path, GLenum type) {
 
 unsigned int buildPlanProgram() {
     const auto vert = engine::core::Paths::shader("scene/ocean_fft_plan.vert");
+    const auto tesc = engine::core::Paths::shader("scene/ocean_fft_plan.tesc");
+    const auto tese = engine::core::Paths::shader("scene/ocean_fft_plan.tese");
     const auto frag = engine::core::Paths::shader("scene/ocean_fft_plan.frag");
 
-    const unsigned int vs = compileStage(vert, GL_VERTEX_SHADER);
-    const unsigned int fs = compileStage(frag, GL_FRAGMENT_SHADER);
+    const unsigned int vs   = compileStage(vert, GL_VERTEX_SHADER);
+    const unsigned int tcs  = compileStage(tesc, GL_TESS_CONTROL_SHADER);
+    const unsigned int tes  = compileStage(tese, GL_TESS_EVALUATION_SHADER);
+    const unsigned int fs   = compileStage(frag, GL_FRAGMENT_SHADER);
 
     unsigned int prog = glCreateProgram();
-    if (vs) glAttachShader(prog, vs);
-    if (fs) glAttachShader(prog, fs);
+    if (vs)  glAttachShader(prog, vs);
+    if (tcs) glAttachShader(prog, tcs);
+    if (tes) glAttachShader(prog, tes);
+    if (fs)  glAttachShader(prog, fs);
     glLinkProgram(prog);
 
     int ok = 0;
@@ -72,8 +79,10 @@ unsigned int buildPlanProgram() {
         engine::core::Logger::error(std::string("OceanFftPlanContent program link error: ") + log);
     }
 
-    if (vs) glDeleteShader(vs);
-    if (fs) glDeleteShader(fs);
+    if (vs)  glDeleteShader(vs);
+    if (tcs) glDeleteShader(tcs);
+    if (tes) glDeleteShader(tes);
+    if (fs)  glDeleteShader(fs);
 
     return prog;
 }
@@ -135,11 +144,22 @@ void OceanFftPlanContent::renderOcean() const {
 
     glUniformMatrix4fv(glGetUniformLocation(program_, "uView"),       1, GL_FALSE, glm::value_ptr(view_));
     glUniformMatrix4fv(glGetUniformLocation(program_, "uProjection"), 1, GL_FALSE, glm::value_ptr(projection_));
+    glUniform3fv(glGetUniformLocation(program_, "uOceanOrigin"), 1, glm::value_ptr(oceanOrigin_));
 
     glUniform3fv(glGetUniformLocation(program_, "uSunDirection"), 1, glm::value_ptr(sunDirection_));
     glUniform3fv(glGetUniformLocation(program_, "uSunColor"),     1, glm::value_ptr(sunColor_));
     glUniform3fv(glGetUniformLocation(program_, "uAmbientColor"), 1, glm::value_ptr(ambientColor_));
     glUniform3fv(glGetUniformLocation(program_, "uCameraPos"),    1, glm::value_ptr(cameraPos_));
+
+    // Tessellation + debug-wave knobs.
+    glUniform1f(glGetUniformLocation(program_, "uTessLevel"),     tessLevel);
+    glUniform1f(glGetUniformLocation(program_, "uMaxTessLevel"),  maxTessLevel);
+    glUniform1f(glGetUniformLocation(program_, "uTessDistance"),  tessDistance);
+    glUniform1f(glGetUniformLocation(program_, "uTime"),          time_);
+    glUniform1i(glGetUniformLocation(program_, "uDebugWaves"),    debugWaves);
+    glUniform1f(glGetUniformLocation(program_, "uDebugAmp"),      debugAmp);
+    glUniform1f(glGetUniformLocation(program_, "uDebugFreq"),     debugFreq);
+    glUniform2f(glGetUniformLocation(program_, "uDebugDir"),      debugDir.x, debugDir.y);
 
     if (environmentCubemap_ != 0) {
         glActiveTexture(GL_TEXTURE0);
@@ -148,7 +168,7 @@ void OceanFftPlanContent::renderOcean() const {
     }
 
     glBindVertexArray(vao_);
-    glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, nullptr);
+    glDrawElements(GL_PATCHES, indexCount_, GL_UNSIGNED_INT, nullptr);
     glBindVertexArray(0);
 
     if (environmentCubemap_ != 0) {
@@ -178,6 +198,11 @@ void OceanFftPlanContent::setFrameData(const glm::mat4& view,
     sunColor_     = sunColor;
     ambientColor_ = ambientColor;
     time_         = time;
+
+    // Camera-following patch origin (plan section 32): snap to the grid so
+    // the mesh does not visually slide under the camera between snap steps.
+    oceanOrigin_.x = std::floor(cameraPos.x / kSnapSize) * kSnapSize;
+    oceanOrigin_.z = std::floor(cameraPos.z / kSnapSize) * kSnapSize;
 }
 
 const std::vector<engine::runtime::SceneNodeInfo>& OceanFftPlanContent::sceneNodes() const {
@@ -217,20 +242,21 @@ void OceanFftPlanContent::buildMesh() {
         }
     }
 
+    // Each grid cell becomes ONE quad patch with 4 control points
+    // (GL_PATCHES, layout(vertices=4) out). Control point ordering matches
+    // the TES assumption:
+    //   p0 = bottom-left, p1 = bottom-right, p2 = top-right, p3 = top-left
     std::vector<unsigned int> indices;
-    indices.reserve(static_cast<size_t>(N * N * 6));
+    indices.reserve(static_cast<size_t>(N * N * 4));
     for (int row = 0; row < N; ++row) {
         for (int col = 0; col < N; ++col) {
-            const unsigned int p0 =  row      * (N + 1) + col;
-            const unsigned int p1 =  row      * (N + 1) + col + 1;
-            const unsigned int p2 = (row + 1) * (N + 1) + col + 1;
-            const unsigned int p3 = (row + 1) * (N + 1) + col;
+            const unsigned int p0 =  row      * (N + 1) + col;      // bottom-left
+            const unsigned int p1 =  row      * (N + 1) + col + 1;  // bottom-right
+            const unsigned int p2 = (row + 1) * (N + 1) + col + 1;  // top-right
+            const unsigned int p3 = (row + 1) * (N + 1) + col;      // top-left
 
             indices.push_back(p0);
             indices.push_back(p1);
-            indices.push_back(p2);
-
-            indices.push_back(p0);
             indices.push_back(p2);
             indices.push_back(p3);
         }

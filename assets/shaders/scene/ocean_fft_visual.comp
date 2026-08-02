@@ -5,10 +5,11 @@
 // ImGui debug view can display it.
 //
 // uMode:
-//   0 = log magnitude   v = log(1 + scale*|H|)
+//   0 = log magnitude   v = log(1 + scale*|H|)   (plan section 44, grayscale)
 //   1 = raw R channel
 //   2 = sqrt magnitude  v = sqrt(|H| * scale)   (better for small h0 ~1e-3)
 //   3 = R channel centered gray (neg -> dark, 0 -> 0.5, pos -> bright)
+//   4 = pseudo-color jet map of sqrt(|H|*scale) (blue=low .. red=high)
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -19,6 +20,15 @@ uniform int  uSize;
 uniform int  uLayer;
 uniform int  uMode;      // see above
 uniform float uScale;    // visualization gain
+
+// Jet colormap: blue -> cyan -> green -> yellow -> red.
+vec3 jet(float v) {
+    v = clamp(v, 0.0, 1.0);
+    float r = clamp(1.5 - abs(4.0 * v - 3.0), 0.0, 1.0);
+    float g = clamp(1.5 - abs(4.0 * v - 2.0), 0.0, 1.0);
+    float b = clamp(1.5 - abs(4.0 * v - 1.0), 0.0, 1.0);
+    return vec3(r, g, b);
+}
 
 void main() {
     const ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
@@ -42,6 +52,10 @@ void main() {
         // Centered gray for signed fields (plan section 44).
         const float v = clamp(value.r * uScale * 0.5 + 0.5, 0.0, 1.0);
         color = vec3(v);
+    } else if (uMode == 4) {
+        // Pseudo-color jet map of sqrt-compressed magnitude.
+        const float mag = sqrt(max(length(value.rg) * uScale, 0.0));
+        color = jet(mag);
     } else {
         color = vec3(value.r * 0.5 + 0.5);
     }

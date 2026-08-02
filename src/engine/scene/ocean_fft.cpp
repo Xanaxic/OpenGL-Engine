@@ -207,6 +207,28 @@ void OceanFFT::update(float time, float /*deltaTime*/) {
         }
     }
 
+    // --- Visualize the initial spectrum (tonemapped) for the debug view ------
+    // The raw h0 magnitude is ~1e-3, so it must be amplified before display.
+    if (visualProgram_ != 0 && spectrumVisualTex_ != 0) {
+        glUseProgram(visualProgram_);
+
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, initialSpectrumTex_);
+        glUniform1i(glGetUniformLocation(visualProgram_, "uSpectrum"), 0);
+        glUniform1f(glGetUniformLocation(visualProgram_, "uScale"), 20000.0f);
+        glUniform1f(glGetUniformLocation(visualProgram_, "uGamma"), 0.5f);
+        glUniform1i(glGetUniformLocation(visualProgram_, "uMode"), 0);  // spectrum mag
+
+        glBindImageTexture(1, spectrumVisualTex_, 0, GL_FALSE, 0,
+                           GL_WRITE_ONLY, GL_RGBA8);
+
+        glDispatchCompute(groups, groups, 1);
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+
+        glUseProgram(0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+
     // --- Visualize displacement map (tonemapped) for the debug view -----------
     if (visualProgram_ != 0 && displacementMapVisualTex_ != 0) {
         glUseProgram(visualProgram_);

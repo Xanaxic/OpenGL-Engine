@@ -1,23 +1,21 @@
-#version 460 core
+#version 450 core
 
-// Phase 0 ocean patch vertex shader — flat XZ grid, no displacement yet.
-// Phase 11 replaces this with a camera-following tessellated patch whose
-// displacement is sampled from the FFT displacement map (worldXZ -> cascade UV).
+// Phase 11a ocean patch vertex shader.
+//
+// The mesh is a quad grid of GL_PATCHES (4 control points per patch).
+// Vertex position is local XZ (Y=0); the scenario adds the camera-following
+// ocean origin so the patch can be recentered each frame (plan section 32).
 
-layout(location = 0) in vec2 aPos;   // XZ grid position
+layout(location = 0) in vec2 aPos;   // local XZ grid position
 
+uniform vec3 uOceanOrigin;   // camera-following patch origin (plan section 32)
 uniform mat4 uView;
 uniform mat4 uProjection;
 
 out vec3 vWorldPos;
-out vec2 vTexCoord;
 
 void main() {
-    // Grid is built centered on origin in XZ; Y = 0 (sea level).
-    vec3 worldPos = vec3(aPos.x, 0.0, aPos.y);
-
+    vec3 worldPos = vec3(aPos.x + uOceanOrigin.x, 0.0, aPos.y + uOceanOrigin.z);
     vWorldPos = worldPos;
-    vTexCoord = aPos / 512.0;   // patch size 512 -> UV in [0,1]
-
     gl_Position = uProjection * uView * vec4(worldPos, 1.0);
 }

@@ -170,9 +170,21 @@ private:
     bool checkResources() const;
     void buildSpectrumProgram();
     void buildPackProgram();
+    void buildFftProgram();
     void buildVisualProgram();
     void dispatchInitialSpectrum();
     void dispatchPackConjugates();
+
+    // Phase 4/5: run the 2D inverse FFT over `layers` layers of src into dst.
+    // size must be a power of two (8..1024); log2 = log2(size). Both passes
+    // normalize by 1/size, so the total scale is 1/size^2 (plan section 22).
+    void runFFT2D(unsigned int src, unsigned int dst,
+                  int size, int log2, int layers);
+    // Phase 4: one-shot single-frequency acceptance test.
+    void runSingleFrequencyTest();
+    // Phase 5: one-shot CPU-vs-GPU general 2D IFFT acceptance test (N=8/16/32,
+    // then N=1024 with an analytic check). Plan sections 45 & 46.5.
+    void runGeneralFftTest();
 
     // GL resources (plan section 3)
     unsigned int initialSpectrumTex_  = 0;   // 1024x1024x4 RGBA32F
@@ -191,6 +203,14 @@ private:
     unsigned int visualProgram_ = 0;         // debug visualization compute
     unsigned int spectrumProgram_ = 0;       // Pass A: initial JONSWAP spectrum
     unsigned int packProgram_ = 0;           // Pass B: Hermitian conjugate pack
+    unsigned int fftProgram_ = 0;            // Phase 4/5: 1D inverse FFT
+
+    // Phase 4/5 scratch textures (1024x1024x8 RGBA32F, work area for the 2D
+    // FFT). 8 layers match the planned fourierData layout (plan section 19:
+    // dispatch z = 8). Small-size acceptance tests reuse the top-left NxN
+    // region of the same textures.
+    unsigned int fftWorkA_ = 0;
+    unsigned int fftWorkB_ = 0;
 
     // Parameters
     GlobalParams   global_;

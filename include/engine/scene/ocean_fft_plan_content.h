@@ -9,13 +9,16 @@ namespace engine::scene {
 
 // Scene content for the new FFT ocean scenario (docs/fft-ocean_plan.md).
 //
-// Phase 0: a flat ocean patch rendered with a minimal water shader. The mesh
-// is a simple static grid for now; Phase 11 replaces it with the camera-
-// following, tessellated patch described by the plan.
+// Phase 11a: the mesh becomes a camera-following quad grid drawn as
+// GL_PATCHES with a distance-based tessellation (plan sections 32-33). The
+// TES applies a debug travelling sine wave so the viewport shows moving
+// waves immediately; Phase 11b swaps the data source to the FFT
+// displacement map once phases 6-10 fill the textures.
 class OceanFftPlanContent : public ISceneContent {
 public:
     static constexpr int   kGridN    = 256;   // cells per side
     static constexpr float kSize     = 512.0f; // world units (patch extent)
+    static constexpr float kSnapSize = kSize / static_cast<float>(kGridN); // 2.0
 
     void initialize(engine::asset::AssetManager& assetManager) override;
     void shutdown() override;
@@ -44,6 +47,15 @@ public:
     // model from the plan: Fresnel, Beckmann, foam, scatter, ...).
     glm::vec3 waterColor = glm::vec3(0.02f, 0.35f, 0.45f);
 
+    // --- Phase 11a tessellation / debug-wave knobs ---
+    float tessLevel     = 4.0f;    // base tessellation far away (plan 33)
+    float maxTessLevel  = 16.0f;   // tessellation near the camera (<= 64)
+    float tessDistance  = 120.0f;  // distance over which level falls off
+    int   debugWaves    = 1;       // 1 = debug sine (11a), 0 = FFT map (11b)
+    float debugAmp      = 1.2f;    // debug sine amplitude (world units)
+    float debugFreq     = 0.35f;   // debug sine frequency (rad/unit)
+    glm::vec2 debugDir  = glm::vec2(0.7f, 0.7f);  // debug sine direction
+
 private:
     void buildMesh();
     void buildProgram();
@@ -62,6 +74,7 @@ private:
     glm::vec3 sunDirection_{0.0f, 1.0f, 0.0f};
     glm::vec3 sunColor_{1.0f};
     glm::vec3 ambientColor_{0.08f, 0.09f, 0.12f};
+    glm::vec3 oceanOrigin_{0.0f};
     float time_ = 0.0f;
 
     bool initialized_ = false;

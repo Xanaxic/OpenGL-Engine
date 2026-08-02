@@ -13,13 +13,24 @@ void ScenarioRegistry::initialize() {
         return;
     }
 
-    // Default to the FFT Ocean scenario while the ocean pipeline is being
-    // developed, so the compute shader runs on startup for quick verification.
+    // Default to the FFT Ocean plan scenario while the ocean pipeline is
+    // being developed, so the compute shader runs on startup for quick
+    // verification. Prefer the strict-plan scenario ("Ocean FFT (Plan)"),
+    // falling back to the legacy "FFT Ocean" name only if it is missing.
     activeIndex_ = 0;
+    const char* preferred = "Ocean FFT (Plan)";
     for (int i = 0; i < static_cast<int>(scenarios_.size()); ++i) {
-        if (std::string(scenarios_[i]->getName()) == "FFT Ocean") {
+        if (std::string(scenarios_[i]->getName()) == preferred) {
             activeIndex_ = i;
             break;
+        }
+    }
+    if (std::string(scenarios_[activeIndex_]->getName()) != preferred) {
+        for (int i = 0; i < static_cast<int>(scenarios_.size()); ++i) {
+            if (std::string(scenarios_[i]->getName()) == "FFT Ocean") {
+                activeIndex_ = i;
+                break;
+            }
         }
     }
     scenarios_[activeIndex_]->onAttach();

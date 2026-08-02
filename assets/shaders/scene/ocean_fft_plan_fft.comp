@@ -1,0 +1,123 @@
+#version 430 core
+
+// ---------------------------------------------------------------------------
+// Phase 4/5 - One-dimensional inverse FFT (plan sections 19-21).
+//
+// Radix-2, Decimation In Time, shared memory, bit-reversed input.
+//
+// Dispatch: (1, size, layers). Each workgroup of 512 threads processes ONE
+// size-long row (uAxis=0) or column (uAxis=1) of ONE array layer.
+//   gl_WorkGroupID.y = row (axis 0) or column (axis 1)
+//   gl_WorkGroupID.z = array layer
+//
+// Each thread handles two elements (tid and tid + size/2).
+//
+//   shared vec4 fftData[1024]   (RG = complex A, BA = complex B)
+//
+// Inverse-FFT twiddle:  W = e^{+i * 2*PI*j / length}
+//
+// Normalization (plan section 22): caller passes uNormalize = 1/N on both
+// the horizontal and the vertical pass, giving 1/N^2 total.
+//
+// Size parameterization (Phase 5, plan section 45): uSize may be 8, 16, 32,
+// or 1024 (power of two, <= 1024). Only threads with tid < uSize/2
+// participate; every thread still reaches every barrier() so the workgroup
+// never deadlocks. This lets the same shader run the small-size CPU-vs-GPU
+// acceptance test and the strict 1024 mode.
+// ---------------------------------------------------------------------------
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(rgba32f, binding = 0) uniform readonly  image2DArray uInput;
+layout(rgba32f, binding = 1) uniform writeonly image2DArray uOutput;
+
+uniform int uSize;        // 8..1024, power of two
+uniform int uLog2Size;    // log2(uSize)
+uniform int uAxis;        // 0 = horizontal (row), 1 = vertical (column)
+uniform int uLayerOffset; // first array layer processed by this dispatch
+uniform float uNormalize; // 1/N per pass
+
+shared vec4 fftData[1024];
+
+vec2 cmul(vec2 a, vec2 b) {
+    float ar = a.x * b.x - a.y * b.y;
+    float ai = a.x * b.y + a.y * b.x;
+    return vec2(ar, ai);
+}
+
+void main() {
+    int tid      = int(gl_LocalInvocationID.x);   // 0..511
+    int rowOrCol = int(gl_WorkGroupID.y);
+    int layer    = int(gl_WorkGroupID.z) + uLayerOffset;
+    int halfSize = uSize >> 1;
+
+    // Only threads tid < halfSize do real work; inactive threads still run
+    // through every barrier() below (no early return, no deadlock).
+    if (tid < halfSize) {
+        int idx0 = tid;
+        int idx1 = tid + halfSize;
+
+        ivec2 coord0;
+        ivec2 coord1;
+        if (uAxis == 0) {
+            coord0 = ivec2(idx0, rowOrCol);
+            coord1 = ivec2(idx1, rowOrCol);
+        } else {
+            coord0 = ivec2(rowOrCol, idx0);
+            coord1 = ivec2(rowOrCol, idx1);
+        }
+
+        vec4 a = imageLoad(uInput, ivec3(coord0, layer));
+        vec4 b = imageLoad(uInput, ivec3(coord1, layer));
+
+        uint r0 = bitfieldReverse(uint(idx0)) >> (32u - uint(uLog2Size));
+        uint r1 = bitfieldReverse(uint(idx1)) >> (32u - uint(uLog2Size));
+        fftData[int(r0)] = a;
+        fftData[int(r1)] = b;
+    }
+
+    memoryBarrierShared();
+    barrier();
+
+    for (int s = 0; s < uLog2Size; ++s) {
+        if (tid < halfSize) {
+            int length = 1 << (s + 1);
+            int halfLen = length >> 1;
+            int block = tid / halfLen;
+            int j     = tid % halfLen;
+            int indexA = block * length + j;
+            int indexB = indexA + halfLen;
+
+            float theta = 6.283185307179586 * float(j) / float(length);
+            vec2 W = vec2(cos(theta), sin(theta));
+
+            vec4 A = fftData[indexA];
+            vec4 B = fftData[indexB];
+
+            vec2 u0 = A.rg;
+            vec2 v0 = cmul(B.rg, W);
+            vec2 u1 = A.ba;
+            vec2 v1 = cmul(B.ba, W);
+
+            fftData[indexA] = vec4(u0.x + v0.x, u0.y + v0.y, u1.x + v1.x, u1.y + v1.y);
+            fftData[indexB] = vec4(u0.x - v0.x, u0.y - v0.y, u1.x - v1.x, u1.y - v1.y);
+        }
+
+        memoryBarrierShared();
+        barrier();
+    }
+
+    if (tid < halfSize) {
+        ivec2 out0;
+        ivec2 out1;
+        if (uAxis == 0) {
+            out0 = ivec2(tid,              rowOrCol);
+            out1 = ivec2(tid + halfSize,   rowOrCol);
+        } else {
+            out0 = ivec2(rowOrCol, tid);
+            out1 = ivec2(rowOrCol, tid + halfSize);
+        }
+        imageStore(uOutput, ivec3(out0, layer), fftData[tid]          * uNormalize);
+        imageStore(uOutput, ivec3(out1, layer), fftData[tid + halfSize] * uNormalize);
+    }
+}
