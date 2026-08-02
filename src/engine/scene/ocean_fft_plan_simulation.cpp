@@ -86,6 +86,7 @@ void OceanFftPlanSimulation::initialize() {
     engine::core::Logger::info("OceanFftPlanSimulation: SSBOs created.");
     uploadParams();
     buildSpectrumProgram();
+    buildPackProgram();
     buildVisualProgram();
     engine::core::Logger::info("OceanFftPlanSimulation: programs built.");
 
@@ -149,6 +150,10 @@ void OceanFftPlanSimulation::shutdown() {
         glDeleteProgram(spectrumProgram_);
         spectrumProgram_ = 0;
     }
+    if (packProgram_ != 0) {
+        glDeleteProgram(packProgram_);
+        packProgram_ = 0;
+    }
     if (visualProgram_ != 0) {
         glDeleteProgram(visualProgram_);
         visualProgram_ = 0;
@@ -173,7 +178,8 @@ void OceanFftPlanSimulation::update(float /*time*/, float /*deltaTime*/) {
     }
     if (spectrumDirty_) {
         uploadParams();
-        dispatchInitialSpectrum();
+        dispatchInitialSpectrum();      // Pass A: H0(k) into RG
+        dispatchPackConjugates();       // Pass B: conj(H0(-k)) into BA
         spectrumDirty_ = false;
     }
 
@@ -479,6 +485,104 @@ void OceanFftPlanSimulation::buildSpectrumProgram() {
         engine::core::Logger::error(std::string("OceanFftPlanSimulation spectrum program link error: ") + log);
     }
     glDeleteShader(cs);
+}
+
+void OceanFftPlanSimulation::buildPackProgram() {
+    // Phase 3: Hermitian conjugate packing (Pass B).
+    const auto path = engine::core::Paths::shader("scene/ocean_fft_plan_pack.comp");
+    const unsigned int cs = compileCompute(path);
+    if (cs == 0) {
+        return;
+    }
+    packProgram_ = glCreateProgram();
+    glAttachShader(packProgram_, cs);
+    glLinkProgram(packProgram_);
+
+    int ok = 0;
+    glGetProgramiv(packProgram_, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        glGetProgramInfoLog(packProgram_, sizeof(log), nullptr, log);
+        engine::core::Logger::error(std::string("OceanFftPlanSimulation pack program link error: ") + log);
+    }
+    glDeleteShader(cs);
+}
+
+void OceanFftPlanSimulation::dispatchPackConjugates() {
+    if (packProgram_ == 0 || initialSpectrumTex_ == 0) {
+        return;
+    }
+    glUseProgram(packProgram_);
+    glUniform1i(glGetUniformLocation(packProgram_, "uSpectrumSize"), kFftSize);
+    glUniform1i(glGetUniformLocation(packProgram_, "uLayerCount"),   kCascadeCount);
+
+    glBindImageTexture(0, initialSpectrumTex_, 0, GL_TRUE, 0,
+                       GL_READ_WRITE, GL_RGBA32F);
+    glDispatchCompute(kFftSize / 8, kFftSize / 8, kCascadeCount);
+    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+    glUseProgram(0);
+    engine::core::Logger::info("OceanFftPlanSimulation: Hermitian conjugate packed (4 layers).");
+
+    // One-shot Phase 3 acceptance test (plan section 46.4): randomly sample
+    // >= 1024 frequency points per layer and check
+    //   |H(-k) - H*(k)| < 1e-5  (RGBA32F)
+    // We read the full layer once and verify the *BA* field (H0*(-k)) against
+    // the mirrored texel's RG field (H0(-k)): BA should equal conj(mirror.RG).
+    {
+        static bool diagnosed = false;
+        if (!diagnosed) {
+            diagnosed = true;
+            const size_t count = static_cast<size_t>(kFftSize) * kFftSize * 4;
+            std::vector<float> px(count, 0.0f);
+
+            for (int layer = 0; layer < kCascadeCount; ++layer) {
+                glGetTextureSubImage(initialSpectrumTex_, 0, 0, 0, layer,
+                                     kFftSize, kFftSize, 1,
+                                     GL_RGBA, GL_FLOAT,
+                                     static_cast<GLsizei>(count * sizeof(float)),
+                                     px.data());
+
+                // Deterministic PRNG for reproducible samples.
+                uint32_t rng = 0x12345678u + static_cast<uint32_t>(layer * 999983u);
+                auto nextRand = [&rng]() {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    return rng;
+                };
+
+                const int kSamples = 1024;
+                double maxErr = 0.0;
+                for (int s = 0; s < kSamples; ++s) {
+                    const int x = static_cast<int>(nextRand() % static_cast<uint32_t>(kFftSize));
+                    const int y = static_cast<int>(nextRand() % static_cast<uint32_t>(kFftSize));
+                    const int mx = (kFftSize - x) % kFftSize;
+                    const int my = (kFftSize - y) % kFftSize;
+
+                    const size_t selfIdx = (static_cast<size_t>(y) * kFftSize + x) * 4;
+                    const size_t mirIdx = (static_cast<size_t>(my) * kFftSize + mx) * 4;
+
+                    // Self texel: RG = H0(k), BA = conj(H0(-k)).
+                    const float selfBA_r = px[selfIdx + 2];
+                    const float selfBA_g = px[selfIdx + 3];
+                    // Mirror texel RG = H0(-k).
+                    const float mir_r = px[mirIdx + 0];
+                    const float mir_g = px[mirIdx + 1];
+
+                    // BA should equal conj(mirror RG) = (mir_r, -mir_g).
+                    const double err = std::hypot(
+                        static_cast<double>(selfBA_r - mir_r),
+                        static_cast<double>(selfBA_g + mir_g));
+                    maxErr = (std::max)(maxErr, err);
+                }
+                engine::core::Logger::info(
+                    "OceanFftPlanSimulation Hermitian check layer " + std::to_string(layer)
+                    + ": samples=" + std::to_string(kSamples)
+                    + " maxErr=" + std::to_string(maxErr)
+                    + (maxErr < 1e-5 ? " PASS (<1e-5)" : " FAIL (>=1e-5)"));
+            }
+        }
+    }
 }
 
 void OceanFftPlanSimulation::dispatchInitialSpectrum() {

@@ -169,8 +169,10 @@ private:
     void uploadParams();
     bool checkResources() const;
     void buildSpectrumProgram();
+    void buildPackProgram();
     void buildVisualProgram();
     void dispatchInitialSpectrum();
+    void dispatchPackConjugates();
 
     // GL resources (plan section 3)
     unsigned int initialSpectrumTex_  = 0;   // 1024x1024x4 RGBA32F
@@ -188,6 +190,7 @@ private:
 
     unsigned int visualProgram_ = 0;         // debug visualization compute
     unsigned int spectrumProgram_ = 0;       // Pass A: initial JONSWAP spectrum
+    unsigned int packProgram_ = 0;           // Pass B: Hermitian conjugate pack
 
     // Parameters
     GlobalParams   global_;

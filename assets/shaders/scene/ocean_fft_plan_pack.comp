@@ -1,0 +1,30 @@
+#version 430 core
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba32f, binding = 0) uniform image2DArray uSpectrum;
+
+uniform int uSpectrumSize;
+uniform int uLayerCount;
+
+void main() {
+    int gx = int(gl_GlobalInvocationID.x);
+    int gy = int(gl_GlobalInvocationID.y);
+    int gz = int(gl_GlobalInvocationID.z);
+    if (gx >= uSpectrumSize || gy >= uSpectrumSize || gz >= uLayerCount) {
+        return;
+    }
+
+    int mx = (uSpectrumSize - gx) % uSpectrumSize;
+    int my = (uSpectrumSize - gy) % uSpectrumSize;
+
+    vec4 h0Mirror = imageLoad(uSpectrum, ivec3(mx, my, gz));
+    vec4 h0Self = imageLoad(uSpectrum, ivec3(gx, gy, gz));
+
+    float pr = h0Self.r;
+    float pg = h0Self.g;
+    float pb = h0Mirror.r;
+    float pa = -h0Mirror.g;
+
+    imageStore(uSpectrum, ivec3(gx, gy, gz), vec4(pr, pg, pb, pa));
+}
