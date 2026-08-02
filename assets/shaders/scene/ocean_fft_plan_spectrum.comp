@@ -1,0 +1,233 @@
+#version 430 core
+
+// ---------------------------------------------------------------------------
+// Phase 2 — Initial JONSWAP spectrum (Pass A of plan section 13).
+//
+// Writes H0(k) for every wave vector k into initialSpectrum layer `cascade`.
+//   RG = Re(H0(k)), Im(H0(k))
+//   BA = 0 (Phase 3 fills the conjugate in a separate pass)
+//
+// Implements (plan sections 5-12):
+//   * wavenumber grid, centered-zero-frequency coordinates
+//   * finite-depth dispersion relation + derivative
+//   * JONSWAP spectrum (alpha, peak omega derived from wind/fetch)
+//   * TMA shallow-water correction
+//   * Cosine-2s directional spreading (wind-directed + broad blend)
+//   * short-wave fade
+//   * Gaussian random complex amplitudes (deterministic hashed RNG)
+//   * per-cascade wavenumber band + raised-cosine overlap weights
+// ---------------------------------------------------------------------------
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba32f, binding = 0) uniform writeonly image2DArray uInitialSpectrum;
+
+// Per-cascade uniforms set by the CPU before each dispatch.
+uniform int   uSpectrumSize;
+uniform int   uCascade;
+uniform float uPhysicalLength;   // L_c (m)
+uniform float uMinWavelength;
+uniform float uMaxWavelength;
+uniform float uGravity;
+uniform float uWaterDepth;
+uniform float uGlobalAmplitude;
+
+// Per-spectrum uniforms (primary for this cascade).
+uniform float uWindSpeed;
+uniform float uWindAngle;
+uniform float uFetch;
+uniform float uSpreadBlend;
+uniform float uSwell;
+uniform float uGamma;
+uniform float uShortWaveFade;
+uniform float uScale;
+uniform float uSeed;       // global simulation seed (plan section 6)
+
+const float PI = 3.141592653589793;
+
+// --- Deterministic hashed RNG (stable across frames for a fixed seed) ------
+uint hash(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float rand01(uint seed) {
+    return float(hash(seed)) / 4294967295.0;
+}
+
+// Box-Muller: standard normal N(0,1).
+float gaussian(uint seed) {
+    const float u = max(rand01(seed), 1e-7);
+    const float v = rand01(seed * 0x9E3779B1u + 0x12345u);
+    return sqrt(-2.0 * log(u)) * cos(2.0 * PI * v);
+}
+
+// --- Finite-depth dispersion relation (plan section 7) ---------------------
+float dispersion(float kMag) {
+    return sqrt(uGravity * kMag * tanh(min(kMag * uWaterDepth, 20.0)));
+}
+
+float dispersionDerivative(float kMag) {
+    const float th = tanh(min(kMag * uWaterDepth, 20.0));
+    const float ch = cosh(min(kMag * uWaterDepth, 20.0));
+    const float omega = dispersion(kMag);
+    // dω/dk = g [ T + kh(1-T²) ] / (2ω)
+    return uGravity * (th + kMag * uWaterDepth * (1.0 - th * th)) / (2.0 * omega);
+}
+
+// --- JONSWAP parameters (plan section 8) -----------------------------------
+float jonswapAlpha(float fetch, float windSpeed) {
+    return 0.076 * pow(uGravity * fetch / (windSpeed * windSpeed), -0.22);
+}
+
+float jonswapPeakOmega(float fetch, float windSpeed) {
+    return 22.0 * pow(windSpeed * fetch / (uGravity * uGravity), -0.33);
+}
+
+// --- TMA shallow-water correction (plan section 9) --------------------------
+float tmaCorrection(float omega) {
+    const float omegaH = omega * sqrt(uWaterDepth / uGravity);
+    if (omegaH <= 1.0) {
+        return 0.5 * omegaH * omegaH;
+    }
+    if (omegaH < 2.0) {
+        return 1.0 - 0.5 * (2.0 - omegaH) * (2.0 - omegaH);
+    }
+    return 1.0;
+}
+
+float wrapPi(float a) {
+    // Map a into [-PI, PI].
+    return a - 2.0 * PI * floor((a + PI) / (2.0 * PI));
+}
+
+// --- Directional spreading (plan section 10) --------------------------------
+// Normalization of the Cosine-2s kernel (polynomial fit, plan 10.3).
+float normalizationFactor(float s) {
+    const float s2 = s * s;
+    const float s3 = s2 * s;
+    const float s4 = s3 * s;
+    if (s < 5.0) {
+        return -0.000564 * s4 + 0.00776 * s3 - 0.044 * s2 + 0.192 * s + 0.163;
+    }
+    return -4.80e-08 * s4 + 1.07e-05 * s3 - 9.53e-04 * s2 + 5.90e-02 * s + 3.93e-01;
+}
+
+float cosine2s(float theta, float s) {
+    return normalizationFactor(s) * pow(max(abs(cos(0.5 * theta)), 1e-6), 2.0 * s);
+}
+
+// Frequency-dependent spreading exponent (plan 10.2).
+float spreadPower(float omega, float peakOmega) {
+    if (omega > peakOmega) {
+        return 9.77 * pow(abs(omega / peakOmega), -2.5);
+    }
+    return 6.97 * pow(abs(omega / peakOmega), 5.0);
+}
+
+float directionSpectrum(float theta, float omega, float peakOmega) {
+    const float s = spreadPower(omega, peakOmega)
+                  + 16.0 * tanh(min(omega / peakOmega, 20.0)) * uSwell * uSwell;
+    // Broad isotropic-ish: (2/π) cos²(Δθ); focused: Cosine-2s around wind dir.
+    const float delta = wrapPi(theta - uWindAngle);
+    return mix(2.0 / PI * cos(delta) * cos(delta),
+               cosine2s(delta, s),
+               uSpreadBlend);
+}
+
+// --- Short-wave fade (plan section 11) --------------------------------------
+float shortWavesFade(float kLength) {
+    return exp(-uShortWaveFade * uShortWaveFade * kLength * kLength);
+}
+
+// --- Raised-cosine cascade band weight (plan section 4) ----------------------
+// Weight = 1 inside [kMin, kMax]; smooth 10% overlap ramps at the edges.
+float cascadeBandWeight(float kLength, float kMin, float kMax) {
+    const float overlapFrac = 0.1f;
+    const float kLow  = kMin;
+    const float kHigh = kMax;
+    const float wLow  = (kHigh - kLow) * overlapFrac;
+    const float wHigh = (kHigh - kLow) * overlapFrac;
+
+    float w = 1.0;
+    // Entering from below.
+    if (kLength < kLow + wLow) {
+        const float x = clamp((kLength - kLow) / max(wLow, 1e-6), 0.0, 1.0);
+        w *= 0.5 - 0.5 * cos(PI * x);
+    }
+    // Exiting above.
+    if (kLength > kHigh - wHigh) {
+        const float x = clamp((kLength - (kHigh - wHigh)) / max(wHigh, 1e-6), 0.0, 1.0);
+        w *= 0.5 - 0.5 * cos(PI * (1.0 - x));
+    }
+    return w;
+}
+
+// --- Entry point -------------------------------------------------------------
+void main() {
+    const ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    if (texel.x >= uSpectrumSize || texel.y >= uSpectrumSize) {
+        return;
+    }
+
+    const float halfN = float(uSpectrumSize) * 0.5;
+    const float deltaK = 2.0 * PI / uPhysicalLength;
+    const vec2 K = (vec2(texel) - vec2(halfN)) * deltaK;
+    const float kLength = length(K);
+
+    // kMin/kMax from this cascade's wavelength band (plan section 4).
+    const float kMin = 2.0 * PI / uMaxWavelength;
+    const float kMax = 2.0 * PI / uMinWavelength;
+
+    vec2 h0 = vec2(0.0);
+    if (kLength >= kMin * 0.9 && kLength <= kMax * 1.1 && kLength > 1e-6) {
+        const float kAngle = atan(K.y, K.x);
+        const float omega = dispersion(kLength);
+        const float dOmegadk = dispersionDerivative(kLength);
+
+        const float alpha = jonswapAlpha(uFetch, uWindSpeed);
+        const float peakOmega = jonswapPeakOmega(uFetch, uWindSpeed);
+
+        // JONSWAP + TMA (plan sections 8-9).
+        const float sigma = (omega <= peakOmega) ? 0.07 : 0.09;
+        const float r = exp(-(omega - peakOmega) * (omega - peakOmega)
+                            / (2.0 * sigma * sigma * peakOmega * peakOmega));
+        const float oneOverOmega = 1.0 / max(omega, 1e-6);
+        const float peakOverOmega = peakOmega / omega;
+        const float jonswap = alpha * uGravity * uGravity
+                            * pow(oneOverOmega, 5.0)
+                            * exp(-1.25 * pow(peakOverOmega, 4.0))
+                            * pow(max(uGamma, 1e-4), r);
+
+        // Angular-frequency spectrum -> wavenumber spectrum (plan section 12).
+        // S(k) = S(omega) * |dω/dk| / k ;  E = S(k) * dk²
+        const float s = jonswap * tmaCorrection(omega)
+                      * directionSpectrum(kAngle, omega, peakOmega)
+                      * shortWavesFade(kLength)
+                      * cascadeBandWeight(kLength, kMin, kMax);
+
+        const float bandScale = s * abs(dOmegadk) / max(kLength, 1e-4)
+                              * deltaK * deltaK;
+        const float amplitude = uGlobalAmplitude * uScale
+                              * sqrt(2.0 * max(bandScale, 0.0));
+
+        // Deterministic Gaussian random phase (plan section 6): the seed must
+        // include pixel x, pixel y, cascade index, and the global seed so
+        // that (a) the spectrum is stable across frames for a fixed seed, and
+        // (b) different seeds and different cascades produce decorrelated
+        // random amplitudes.
+        const uint seed = uint(texel.x) * 2654435761u
+                        + uint(texel.y) * 40503u
+                        + uint(uCascade) * 0x9E3779B9u
+                        + floatBitsToUint(uSeed) * 0x7F4A7C15u;
+        const float g1 = gaussian(seed);
+        const float g2 = gaussian(seed + 0x9E3779B9u);
+        h0 = vec2(g1, g2) * amplitude;
+    }
+
+    imageStore(uInitialSpectrum, ivec3(texel, uCascade), vec4(h0, 0.0, 0.0));
+}

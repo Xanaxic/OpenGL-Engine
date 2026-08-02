@@ -1,0 +1,268 @@
+#include "engine/scene/ocean_fft_plan_content.h"
+
+#include "engine/core/logger.h"
+#include "engine/core/paths.h"
+
+#include <glad/glad.h>
+#include <glm/gtc/type_ptr.hpp>
+
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace engine::scene {
+
+// ---------------------------------------------------------------------------
+// Private compilation helpers
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string readFile(const std::filesystem::path& path) {
+    std::ifstream file(path);
+    if (!file.is_open()) {
+        engine::core::Logger::error("OceanFftPlanContent: cannot open shader: " + path.string());
+        return "";
+    }
+    std::ostringstream ss;
+    ss << file.rdbuf();
+    return ss.str();
+}
+
+unsigned int compileStage(const std::filesystem::path& path, GLenum type) {
+    const std::string src = readFile(path);
+    if (src.empty()) {
+        return 0;
+    }
+    unsigned int id = glCreateShader(type);
+    const char* c   = src.c_str();
+    glShaderSource(id, 1, &c, nullptr);
+    glCompileShader(id);
+
+    int ok = 0;
+    glGetShaderiv(id, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        glGetShaderInfoLog(id, sizeof(log), nullptr, log);
+        engine::core::Logger::error(
+            std::string("OceanFftPlanContent shader compile error [") + path.filename().string() + "]: " + log);
+    }
+    return id;
+}
+
+unsigned int buildPlanProgram() {
+    const auto vert = engine::core::Paths::shader("scene/ocean_fft_plan.vert");
+    const auto frag = engine::core::Paths::shader("scene/ocean_fft_plan.frag");
+
+    const unsigned int vs = compileStage(vert, GL_VERTEX_SHADER);
+    const unsigned int fs = compileStage(frag, GL_FRAGMENT_SHADER);
+
+    unsigned int prog = glCreateProgram();
+    if (vs) glAttachShader(prog, vs);
+    if (fs) glAttachShader(prog, fs);
+    glLinkProgram(prog);
+
+    int ok = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
+        engine::core::Logger::error(std::string("OceanFftPlanContent program link error: ") + log);
+    }
+
+    if (vs) glDeleteShader(vs);
+    if (fs) glDeleteShader(fs);
+
+    return prog;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// ISceneContent interface
+// ---------------------------------------------------------------------------
+
+void OceanFftPlanContent::initialize(engine::asset::AssetManager& /*assetManager*/) {
+    if (initialized_) {
+        return;
+    }
+    buildMesh();
+    buildProgram();
+
+    nodes_ = {
+        {1, "Camera",             "Fly camera",                       false},
+        {2, "Directional Sun",    "Day-night lighting rig",           false},
+        {3, "Skybox / Environment", "Blended cubemap background",     false},
+        {10, "Ocean Plane",       "Flat patch (FFT displacement later)", false},
+    };
+
+    initialized_ = true;
+}
+
+void OceanFftPlanContent::shutdown() {
+    if (ebo_ != 0)     { glDeleteBuffers(1, &ebo_);       ebo_     = 0; }
+    if (vbo_ != 0)     { glDeleteBuffers(1, &vbo_);       vbo_     = 0; }
+    if (vao_ != 0)     { glDeleteVertexArrays(1, &vao_);  vao_     = 0; }
+    if (program_ != 0) { glDeleteProgram(program_);       program_ = 0; }
+    initialized_ = false;
+}
+
+void OceanFftPlanContent::update(float deltaTime) {
+    time_ += deltaTime;
+}
+
+void OceanFftPlanContent::render(SceneRenderMode /*mode*/, Shader& /*shader*/) const {
+    // The scenario calls renderOcean() directly; no render pass invokes this.
+}
+
+void OceanFftPlanContent::setEnvironmentCubemap(unsigned int cubemapId) {
+    environmentCubemap_ = cubemapId;
+}
+
+void OceanFftPlanContent::renderOcean() const {
+    if (program_ == 0 || vao_ == 0) {
+        return;
+    }
+
+    const GLboolean cullFaceEnabled = glIsEnabled(GL_CULL_FACE);
+    if (cullFaceEnabled == GL_TRUE) {
+        glDisable(GL_CULL_FACE);
+    }
+
+    glUseProgram(program_);
+
+    glUniformMatrix4fv(glGetUniformLocation(program_, "uView"),       1, GL_FALSE, glm::value_ptr(view_));
+    glUniformMatrix4fv(glGetUniformLocation(program_, "uProjection"), 1, GL_FALSE, glm::value_ptr(projection_));
+
+    glUniform3fv(glGetUniformLocation(program_, "uSunDirection"), 1, glm::value_ptr(sunDirection_));
+    glUniform3fv(glGetUniformLocation(program_, "uSunColor"),     1, glm::value_ptr(sunColor_));
+    glUniform3fv(glGetUniformLocation(program_, "uAmbientColor"), 1, glm::value_ptr(ambientColor_));
+    glUniform3fv(glGetUniformLocation(program_, "uCameraPos"),    1, glm::value_ptr(cameraPos_));
+
+    if (environmentCubemap_ != 0) {
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_CUBE_MAP, environmentCubemap_);
+        glUniform1i(glGetUniformLocation(program_, "uEnvironment"), 0);
+    }
+
+    glBindVertexArray(vao_);
+    glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, nullptr);
+    glBindVertexArray(0);
+
+    if (environmentCubemap_ != 0) {
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+    }
+    glBindVertexArray(0);
+
+    glUseProgram(0);
+
+    if (cullFaceEnabled == GL_TRUE) {
+        glEnable(GL_CULL_FACE);
+    }
+}
+
+void OceanFftPlanContent::setFrameData(const glm::mat4& view,
+                                       const glm::mat4& projection,
+                                       const glm::vec3& cameraPos,
+                                       const glm::vec3& sunDirection,
+                                       const glm::vec3& sunColor,
+                                       const glm::vec3& ambientColor,
+                                       float time) {
+    view_         = view;
+    projection_   = projection;
+    cameraPos_    = cameraPos;
+    sunDirection_ = sunDirection;
+    sunColor_     = sunColor;
+    ambientColor_ = ambientColor;
+    time_         = time;
+}
+
+const std::vector<engine::runtime::SceneNodeInfo>& OceanFftPlanContent::sceneNodes() const {
+    return nodes_;
+}
+
+std::vector<engine::runtime::InspectorEntry> OceanFftPlanContent::inspectorData(int nodeId) const {
+    if (nodeId == 10) {
+        return {
+            {"Type",       "Ocean FFT (Plan) — Phase 0 skeleton"},
+            {"Grid",       std::to_string(kGridN) + " x " + std::to_string(kGridN) + " cells"},
+            {"World size", std::to_string(static_cast<int>(kSize)) + " x " + std::to_string(static_cast<int>(kSize)) + " units"},
+            {"Status",     "Flat patch; FFT pipeline not yet connected"},
+        };
+    }
+    return {};
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
+
+void OceanFftPlanContent::buildMesh() {
+    constexpr int   N    = kGridN;
+    constexpr float size = kSize;
+    constexpr float step = size / static_cast<float>(N);
+    constexpr float half = size / 2.0f;
+
+    // (N+1)*(N+1) vertices in the XZ plane, centered on origin.
+    std::vector<glm::vec2> vertices;
+    vertices.reserve(static_cast<size_t>((N + 1) * (N + 1)));
+    for (int row = 0; row <= N; ++row) {
+        for (int col = 0; col <= N; ++col) {
+            const float x = -half + static_cast<float>(col) * step;
+            const float z = -half + static_cast<float>(row) * step;
+            vertices.push_back({x, z});
+        }
+    }
+
+    std::vector<unsigned int> indices;
+    indices.reserve(static_cast<size_t>(N * N * 6));
+    for (int row = 0; row < N; ++row) {
+        for (int col = 0; col < N; ++col) {
+            const unsigned int p0 =  row      * (N + 1) + col;
+            const unsigned int p1 =  row      * (N + 1) + col + 1;
+            const unsigned int p2 = (row + 1) * (N + 1) + col + 1;
+            const unsigned int p3 = (row + 1) * (N + 1) + col;
+
+            indices.push_back(p0);
+            indices.push_back(p1);
+            indices.push_back(p2);
+
+            indices.push_back(p0);
+            indices.push_back(p2);
+            indices.push_back(p3);
+        }
+    }
+    indexCount_ = static_cast<int>(indices.size());
+
+    glGenVertexArrays(1, &vao_);
+    glGenBuffers(1, &vbo_);
+    glGenBuffers(1, &ebo_);
+
+    glBindVertexArray(vao_);
+
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+    glBufferData(GL_ARRAY_BUFFER,
+                 static_cast<GLsizeiptr>(vertices.size() * sizeof(glm::vec2)),
+                 vertices.data(),
+                 GL_STATIC_DRAW);
+
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(glm::vec2), nullptr);
+
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo_);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+                 static_cast<GLsizeiptr>(indices.size() * sizeof(unsigned int)),
+                 indices.data(),
+                 GL_STATIC_DRAW);
+
+    glBindVertexArray(0);
+}
+
+void OceanFftPlanContent::buildProgram() {
+    program_ = buildPlanProgram();
+}
+
+}  // namespace engine::scene

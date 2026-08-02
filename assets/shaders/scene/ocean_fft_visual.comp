@@ -1,0 +1,55 @@
+#version 430 core
+
+// OceanFftPlanSimulation debug visualization (plan section 44).
+// Copies one layer of the initial spectrum into an RGBA8 2D texture so the
+// ImGui debug view can display it.
+//
+// uMode:
+//   0 = log magnitude   v = log(1 + scale*|H|)
+//   1 = raw R channel
+//   2 = sqrt magnitude  v = sqrt(|H| * scale)   (better for small h0 ~1e-3)
+//   3 = R channel centered gray (neg -> dark, 0 -> 0.5, pos -> bright)
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(rgba32f, binding = 0) uniform readonly image2DArray uSpectrum;
+layout(rgba8,   binding = 1) uniform writeonly image2D    uOutput;
+
+uniform int  uSize;
+uniform int  uLayer;
+uniform int  uMode;      // see above
+uniform float uScale;    // visualization gain
+
+void main() {
+    const ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= uSize || coord.y >= uSize) {
+        return;
+    }
+
+    const vec4 value = imageLoad(uSpectrum, ivec3(coord, uLayer));
+
+    vec3 color;
+    if (uMode == 0) {
+        // log(1 + scale * |H|) (plan section 44).
+        const float mag = log(1.0 + uScale * length(value.rg));
+        color = vec3(mag);
+    } else if (uMode == 2) {
+        // sqrt compression: good for small |h0| (~1e-3) so the energy ring
+        // around the origin is clearly visible.
+        const float mag = sqrt(max(length(value.rg) * uScale, 0.0));
+        color = vec3(mag);
+    } else if (uMode == 3) {
+        // Centered gray for signed fields (plan section 44).
+        const float v = clamp(value.r * uScale * 0.5 + 0.5, 0.0, 1.0);
+        color = vec3(v);
+    } else {
+        color = vec3(value.r * 0.5 + 0.5);
+    }
+
+    // NaN / Inf -> pure magenta (plan section 44).
+    if (isnan(value.r) || isinf(value.r) || isnan(value.g) || isinf(value.g)) {
+        color = vec3(1.0, 0.0, 1.0);
+    }
+
+    imageStore(uOutput, coord, vec4(color, 1.0));
+}

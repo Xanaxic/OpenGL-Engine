@@ -1,3 +1,4 @@
 {
-  "clangd.path": "C:\\Users\\Administrator\\AppData\\Local\\Microsoft\\WinGet\\Links\\clangd.exe"
+  "clangd.path": "C:\\Users\\Administrator\\AppData\\Local\\Microsoft\\WinGet\\Links\\clangd.exe",
+  "python.languageServer": "None"
 }

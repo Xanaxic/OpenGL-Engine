@@ -14,6 +14,7 @@
 #include "engine/renderer/primitives.h"
 #include "engine/runtime/composite_outdoor_scenario.h"
 #include "engine/runtime/material_lab_scenario.h"
+#include "engine/runtime/ocean_fft_plan_scenario.h"
 #include "engine/runtime/ocean_scenario.h"
 #include "engine/runtime/post_process_scenario.h"
 #include "engine/runtime/scenario.h"
@@ -371,6 +372,7 @@ void Application::initialize() {
     scenarioRegistry_.add(std::make_unique<engine::runtime::MaterialLabScenario>(assetManager_));
     scenarioRegistry_.add(std::make_unique<engine::runtime::ShadowScenario>(assetManager_));
     scenarioRegistry_.add(std::make_unique<engine::runtime::PostProcessScenario>(assetManager_));
+    scenarioRegistry_.add(std::make_unique<engine::runtime::OceanFftPlanScenario>(assetManager_));
     scenarioRegistry_.add(std::make_unique<engine::runtime::OceanScenario>(assetManager_));
     scenarioRegistry_.initialize();
 

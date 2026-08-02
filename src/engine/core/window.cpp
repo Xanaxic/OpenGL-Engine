@@ -19,10 +19,12 @@ void Window::initialize(const WindowSpecification& specification) {
         throw std::runtime_error("Failed to initialize GLFW.");
     }
 
-    // OpenGL 4.3 is required for compute shaders (GPU FFT ocean simulation).
-    // Existing shaders target 4.10 core and remain fully compatible.
+    // OpenGL 4.5 is required for the FFT ocean pipeline: 4.3 compute shaders
+    // (spectrum/FFT passes) plus 4.5 DSA texture APIs (glGetTextureSubImage
+    // used for spectrum validation, glTextureStorage* later). Existing shaders
+    // target 4.10 core and remain fully compatible.
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
 
 #ifdef __APPLE__
