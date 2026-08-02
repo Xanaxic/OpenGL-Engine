@@ -13,7 +13,15 @@ void ScenarioRegistry::initialize() {
         return;
     }
 
+    // Default to the FFT Ocean scenario while the ocean pipeline is being
+    // developed, so the compute shader runs on startup for quick verification.
     activeIndex_ = 0;
+    for (int i = 0; i < static_cast<int>(scenarios_.size()); ++i) {
+        if (std::string(scenarios_[i]->getName()) == "FFT Ocean") {
+            activeIndex_ = i;
+            break;
+        }
+    }
     scenarios_[activeIndex_]->onAttach();
 }
 

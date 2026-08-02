@@ -1,0 +1,93 @@
+#version 430 core
+
+// ---------------------------------------------------------------------------
+// Ocean spectrum time evolution — Tessendorf model.
+//
+// Evolves the initial spectrum h0(k) through time and derives the
+// displacement spectrum and slope spectrum, packed via the Hermitian
+// property so two real spectra share one complex texture (halves the
+// number of IFFTs required later). Outputs are consumed by the IFFT stage.
+//
+//   h̃(k,t) = h0(k)·e^{iωt} + h0*(-k)·e^{-iωt}
+//
+// The dispersion is quantized to a repeatTime grid so the animation loops
+// seamlessly (see Gikster "Oceans: Theory to Implementation").
+//
+// Gikster's packed outputs (each vec4 holds two complex values):
+//   displacement_spectrum RG = D_x + i·D_z
+//   displacement_spectrum BA = D_y + i·dDz/dx
+//   slope_spectrum         RG = dDy/dx + i·dDy/dz
+//   slope_spectrum         BA = dDx/dx + i·dDz/dz
+//
+// where (ih = rotate90(h̃)):
+//   D_x     =  ih·kx/|k|       D_y     = h̃          D_z = ih·ky/|k|
+//   dDx/dx  = -h̃·kx²/|k|      dDy/dx  = ih·kx      dDz/dx = -h̃·kx·ky/|k|
+//   dDy/dz  =  ih·ky           dDz/dz  = -h̃·ky²/|k|
+// ---------------------------------------------------------------------------
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, binding = 0) uniform readonly  image2D uInitialSpectrum;   // h0 in RG
+layout(rgba16f, binding = 1) uniform writeonly image2D uDisplacementSpectrum;
+layout(rgba16f, binding = 2) uniform writeonly image2D uSlopeSpectrum;
+
+uniform int   uSpectrumSize;
+uniform float uTime;
+uniform float uRepeatTime;   // animation loop period (s)
+uniform float uLengthScale;  // simulation domain size (m)
+
+const float PI = 3.141592653589793;
+const float G  = 9.81;
+
+vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+
+void main() {
+    ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    if (texel.x >= uSpectrumSize || texel.y >= uSpectrumSize) {
+        return;
+    }
+
+    // --- Read own h0 and the conjugate of the mirrored sample ----------------
+    vec2 h0     = imageLoad(uInitialSpectrum, texel).rg;
+    ivec2 mirror = ivec2((uSpectrumSize - texel.x) % uSpectrumSize,
+                         (uSpectrumSize - texel.y) % uSpectrumSize);
+    vec2 h0neg   = imageLoad(uInitialSpectrum, mirror).rg;
+    vec2 h0negCj = vec2(h0neg.x, -h0neg.y);
+
+    // --- Wave vector ----------------------------------------------------------
+    float halfN   = float(uSpectrumSize) / 2.0;
+    float deltaK  = 2.0 * PI / uLengthScale;
+    vec2  K       = (vec2(texel) - vec2(halfN)) * deltaK;
+    float kMag    = length(K);
+    float kMagRcp = (kMag < 1e-4) ? 1.0 : (1.0 / kMag);
+
+    // --- Quantized dispersion for seamless looping ---------------------------
+    float w0        = 2.0 * PI / max(uRepeatTime, 1e-3);
+    float dispersion = floor(sqrt(G * kMag) / w0) * w0 * uTime;
+
+    vec2 e = vec2(cos(dispersion), sin(dispersion));   // e^{ iωt}
+    vec2 eCj = vec2(e.x, -e.y);                        // e^{-iωt}
+
+    // --- Time evolution (Gikster convention: h0·e^{iωt} + h0*·e^{-iωt}) -------
+    vec2 htilde = cmul(h0, e) + cmul(h0negCj, eCj);
+    vec2 ih     = vec2(-htilde.y, htilde.x);   // rotate90
+
+    // --- Individual spectra (complex) ----------------------------------------
+    vec2 D_x    =  ih * K.x * kMagRcp;
+    vec2 D_y    =  htilde;
+    vec2 D_z    =  ih * K.y * kMagRcp;
+    vec2 dDxdx  = -htilde * K.x * K.x * kMagRcp;
+    vec2 dDydx  =  ih * K.x;
+    vec2 dDzdx  = -htilde * K.x * K.y * kMagRcp;
+    vec2 dDydz  =  ih * K.y;
+    vec2 dDzdz  = -htilde * K.y * K.y * kMagRcp;
+
+    // --- Hermitian packing: complex a + i·b stored as (a.x - b.y, a.y + b.x) --
+    vec2 hDispX = vec2(D_x.x - D_z.y,  D_x.y + D_z.x);    // D_x + i·D_z
+    vec2 hDispZ = vec2(D_y.x - dDzdx.y, D_y.y + dDzdx.x); // D_y + i·dDz/dx
+    vec2 hSlpX  = vec2(dDydx.x - dDydz.y, dDydx.y + dDydz.x); // dDy/dx + i·dDy/dz
+    vec2 hSlpZ  = vec2(dDxdx.x - dDzdz.y, dDxdx.y + dDzdz.x); // dDx/dx + i·dDz/dz
+
+    imageStore(uDisplacementSpectrum, texel, vec4(hDispX, hDispZ));
+    imageStore(uSlopeSpectrum,        texel, vec4(hSlpX,  hSlpZ));
+}

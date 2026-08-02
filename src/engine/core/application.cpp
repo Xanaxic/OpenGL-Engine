@@ -528,6 +528,23 @@ void Application::routeSceneInput() {
         activeSceneInputWindow_ != nullptr;
     const bool enableSceneInput = continueSceneInput || (viewportActive && rightMouseDown);
 
+    // --- Temporary diagnostics for scene-input routing ---
+    {
+        static float lastLogTime = 0.0f;
+        static bool  lastState = false;
+        if (glfwGetTime() - lastLogTime > 0.5 && enableSceneInput != lastState) {
+            lastLogTime = glfwGetTime();
+            lastState = enableSceneInput;
+            engine::core::Logger::info(
+                "SceneInput state=" + std::string(enableSceneInput ? "ON" : "OFF") +
+                " panelVisible=" + (editorContext_.isPanelVisible(engine::editor::PanelId::Viewport) ? "1" : "0") +
+                " hovered=" + (editorContext_.viewportHovered() ? "1" : "0") +
+                " focused=" + (editorContext_.viewportFocused() ? "1" : "0") +
+                " rightDown=" + (rightMouseDown ? "1" : "0") +
+                " continue=" + (continueSceneInput ? "1" : "0"));
+        }
+    }
+
     auto restoreCursor = [this, &setCursorModeForWindow](GLFWwindow* targetWindow) {
         if (targetWindow == nullptr) {
             return;

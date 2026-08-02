@@ -283,8 +283,14 @@ void ViewportPanel::render(EditorContext& context) {
         context.setViewportSize(viewportWidth, viewportHeight);
     }
 
-    context.setViewportHovered(ImGui::IsWindowHovered());
-    context.setViewportFocused(ImGui::IsWindowFocused());
+    // Use AllowWhenBlockedByActiveItem so the viewport stays "hovered" while
+    // a mouse button is held down (e.g. right-drag for camera look). Without
+    // it, IsWindowHovered() returns false during drags, which disables scene
+    // input the moment you press the button.
+    context.setViewportHovered(
+        ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem));
+    context.setViewportFocused(
+        ImGui::IsWindowFocused() || ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem));
     if (ImGuiViewport* viewport = ImGui::GetWindowViewport(); viewport != nullptr) {
         context.setViewportPlatformHandle(viewport->PlatformHandle);
     } else {

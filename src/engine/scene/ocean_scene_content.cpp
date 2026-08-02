@@ -7,6 +7,8 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -119,6 +121,15 @@ void OceanSceneContent::render(SceneRenderMode /*mode*/, Shader& /*shader*/) con
     // OceanScenario calls renderOcean() directly; no render pass invokes this.
 }
 
+void OceanSceneContent::setFFTTextures(unsigned int displacementMap, unsigned int slopeMap) {
+    fftDisplacementMap_ = displacementMap;
+    fftSlopeMap_        = slopeMap;
+}
+
+void OceanSceneContent::setEnvironmentCubemap(unsigned int cubemapId) {
+    environmentCubemap_ = cubemapId;
+}
+
 void OceanSceneContent::renderOcean() const {
     if (program_ == 0 || vao_ == 0) {
         return;
@@ -141,15 +152,50 @@ void OceanSceneContent::renderOcean() const {
     glUniform3fv(glGetUniformLocation(program_, "uAmbientColor"), 1, glm::value_ptr(ambientColor_));
     glUniform3fv(glGetUniformLocation(program_, "uCameraPos"),    1, glm::value_ptr(cameraPos_));
 
-    // Vertex-wave animation
-    glUniform1f(glGetUniformLocation(program_, "uTime"),           time_);
-    glUniform1f(glGetUniformLocation(program_, "uWaveAmplitude"),  waveAmplitude);
-    glUniform1f(glGetUniformLocation(program_, "uWaveOmega"),      waveOmega);
-    glUniform1f(glGetUniformLocation(program_, "uWavePhi"),        wavePhi);
+    // Adaptive tessellation
+    glUniform1f(glGetUniformLocation(program_, "uTessLevel"),     tessLevel);
+    glUniform1f(glGetUniformLocation(program_, "uMaxTessLevel"),  tessLevel * 8.0f);
+    glUniform1f(glGetUniformLocation(program_, "uTessDistance"),  80.0f);
 
-    // Draw
+    // --- Wave field (video steps 1-4): single fBm loop ---
+    glUniform1f(glGetUniformLocation(program_, "uWaveSharpness"), waveSharpness);
+    glUniform1f(glGetUniformLocation(program_, "uTime"),      time_);
+
+    glUniform1i(glGetUniformLocation(program_, "uFbmOctaves"),   fbmOctaves);
+    glUniform1f(glGetUniformLocation(program_, "uFbmAmplitude"), fbmAmplitude);
+    glUniform1f(glGetUniformLocation(program_, "uFbmFrequency"), fbmFrequency);
+    glUniform1f(glGetUniformLocation(program_, "uFbmFreqScale"), fbmFreqScale);
+    glUniform1f(glGetUniformLocation(program_, "uFbmAmpScale"),  fbmAmpScale);
+    glUniform1f(glGetUniformLocation(program_, "uFbmSpeed"),     fbmSpeed);
+    glUniform1f(glGetUniformLocation(program_, "uFbmDirection"), fbmDirection);
+    glUniform1f(glGetUniformLocation(program_, "uWarpStrength"), warpStrength);
+
+    // --- Per-pixel detail (step 5b) ---
+    glUniform1i(glGetUniformLocation(program_, "uDetailOctaves"),   detailOctaves);
+    glUniform1f(glGetUniformLocation(program_, "uDetailFrequency"), detailFrequency);
+    glUniform1f(glGetUniformLocation(program_, "uDetailAmplitude"), detailAmplitude);
+    glUniform1f(glGetUniformLocation(program_, "uDetailSpeed"),     detailSpeed);
+
+    // --- Distance fog (step 6) ---
+    glUniform1f(glGetUniformLocation(program_, "uFogDensity"),      fogDensity);
+    glUniform1f(glGetUniformLocation(program_, "uFogHeightFactor"), fogHeightFactor);
+    glUniform3fv(glGetUniformLocation(program_, "uFogColor"), 1, glm::value_ptr(fogColor));
+
+    // --- Environment cubemap for reflections (step 5) ---
+    if (environmentCubemap_ != 0) {
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_CUBE_MAP, environmentCubemap_);
+        glUniform1i(glGetUniformLocation(program_, "uEnvironment"), 2);
+    }
+
     glBindVertexArray(vao_);
     glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, nullptr);
+    glBindVertexArray(0);
+
+    if (environmentCubemap_ != 0) {
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+    }
     glBindVertexArray(0);
 
     glUseProgram(0);
@@ -166,12 +212,11 @@ const std::vector<engine::runtime::SceneNodeInfo>& OceanSceneContent::sceneNodes
 std::vector<engine::runtime::InspectorEntry> OceanSceneContent::inspectorData(int nodeId) const {
     if (nodeId == 10) {
         return {
-            {"Type",       "Vertex-displaced grid (GL_TRIANGLES)"},
+            {"Type",       "fBm fake water (GL_TRIANGLES)"},
             {"Grid",       std::to_string(kDefaultGridN) + " x " + std::to_string(kDefaultGridN) + " cells"},
             {"World size", std::to_string(static_cast<int>(kDefaultSize)) + " x " + std::to_string(static_cast<int>(kDefaultSize)) + " units"},
-            {"Wave amp",   std::to_string(waveAmplitude)},
-            {"Wave omega", std::to_string(waveOmega)},
-            {"Wave phi",   std::to_string(wavePhi)},
+            {"fBm octaves", std::to_string(fbmOctaves)},
+            {"Sharpness",  std::to_string(waveSharpness)},
         };
     }
     return {};

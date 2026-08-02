@@ -1,0 +1,56 @@
+#version 430 core
+
+// ---------------------------------------------------------------------------
+// Radix-2 Cooley-Tukey IFFT — one butterfly stage per dispatch.
+//
+// Full 2D IFFT = log2(N) horizontal passes + log2(N) vertical passes,
+// ping-ponging between two buffers (uInput/uOutput).
+//
+// Butterfly texture: log2(N) columns x N rows (RGBA16F), access (step, index).
+//   texel(step, index) = (W.x, W.y, i, i+b)
+// where b = N >> (step+1), i = (2*b*(k/b) + k%b) % N, k = index
+//     W = e^{+2πi·((k/b)*b)/N}   (conjugated → inverse transform)
+//   for index in [0, N/2) the mirrored half (index+N/2) stores (-W, i, i+b).
+//
+// Each texel holds two independent complex values (RG and BA), so a single
+// pass transforms two real spectra at once (Hermitian packing benefit).
+// ---------------------------------------------------------------------------
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, binding = 0) uniform readonly  image2D uInput;     // ping-pong buffer
+layout(rgba16f, binding = 1) uniform writeonly image2D uOutput;    // other ping-pong buffer
+layout(rgba16f, binding = 2) uniform readonly  image2D uButterfly;
+
+uniform int uStep;        // 0 .. log2(N)-1
+uniform int uHorizontal;  // 1 = row IFFT, 0 = column IFFT
+
+vec2 cmul(vec2 a, vec2 b) {
+    return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+
+    // Butterfly lookup: (x=step, y=index) matching the precomputed texture.
+    int index = (uHorizontal == 1) ? id.x : id.y;
+    vec4 bf  = imageLoad(uButterfly, ivec2(uStep, index));
+    // Precomputed W is the forward-transform twiddle (e^{-2πi·...}); the
+    // inverse transform uses its conjugate.
+    vec2 W   = vec2(bf.r, -bf.g);
+    ivec2 idx = ivec2(bf.ba);
+
+    vec4 a, b;
+    if (uHorizontal == 1) {
+        a = imageLoad(uInput, ivec2(idx.x, id.y));
+        b = imageLoad(uInput, ivec2(idx.y, id.y));
+    } else {
+        a = imageLoad(uInput, ivec2(id.x, idx.x));
+        b = imageLoad(uInput, ivec2(id.x, idx.y));
+    }
+
+    vec4 outv;
+    outv.rg = a.rg + cmul(W, b.rg);
+    outv.ba = a.ba + cmul(W, b.ba);
+    imageStore(uOutput, id, outv);
+}

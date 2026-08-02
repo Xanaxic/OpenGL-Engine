@@ -1,5 +1,6 @@
 #include "engine/core/input.h"
 
+#include "engine/core/logger.h"
 #include "engine/core/window.h"
 
 #include <GLFW/glfw3.h>
@@ -59,6 +60,13 @@ void Input::beginFrame() {
 }
 
 bool Input::isKeyDown(const int key) const {
+    // When scene input is enabled (cursor captured for the viewport), use the
+    // native GLFW key state. ImGui's key state is unreliable while the cursor
+    // is disabled / the app window doesn't have ImGui focus.
+    if (sceneInputEnabled_) {
+        return key >= 0 && key < static_cast<int>(keys_.size()) ? keys_[key] : false;
+    }
+
     if (hasImGuiInputState()) {
         const ImGuiKey imguiKey = toImGuiKey(key);
         if (imguiKey != ImGuiKey_None) {
@@ -73,7 +81,7 @@ bool Input::isMouseButtonDown(const int button) const {
     const bool rawState =
         button >= 0 && button < static_cast<int>(mouseButtons_.size()) ? mouseButtons_[button] : false;
 
-    if (hasImGuiInputState()) {
+    if (hasImGuiInputState() && !sceneInputEnabled_) {
         const ImGuiIO& io = ImGui::GetIO();
         const bool imguiState = button >= 0 && button < IM_ARRAYSIZE(io.MouseDown) ? io.MouseDown[button] : false;
         return rawState || imguiState;
@@ -83,7 +91,7 @@ bool Input::isMouseButtonDown(const int button) const {
 }
 
 float Input::mouseX() const {
-    if (hasImGuiInputState()) {
+    if (hasImGuiInputState() && !sceneInputEnabled_) {
         return ImGui::GetIO().MousePos.x;
     }
 
@@ -91,7 +99,7 @@ float Input::mouseX() const {
 }
 
 float Input::mouseY() const {
-    if (hasImGuiInputState()) {
+    if (hasImGuiInputState() && !sceneInputEnabled_) {
         return ImGui::GetIO().MousePos.y;
     }
 
@@ -99,7 +107,10 @@ float Input::mouseY() const {
 }
 
 float Input::mouseDeltaX() const {
-    if (hasImGuiInputState()) {
+    // While scene input is enabled the cursor is disabled (GLFW_CURSOR_DISABLED),
+    // so ImGui stops updating MouseDelta. Use the raw GLFW cursor-position
+    // deltas tracked by our own callback instead.
+    if (hasImGuiInputState() && !sceneInputEnabled_) {
         return ImGui::GetIO().MouseDelta.x;
     }
 
@@ -107,7 +118,7 @@ float Input::mouseDeltaX() const {
 }
 
 float Input::mouseDeltaY() const {
-    if (hasImGuiInputState()) {
+    if (hasImGuiInputState() && !sceneInputEnabled_) {
         return -ImGui::GetIO().MouseDelta.y;
     }
 
@@ -142,6 +153,12 @@ void Input::keyCallback(GLFWwindow* window, const int key, const int scancode, c
     auto* owner = static_cast<Window*>(glfwGetWindowUserPointer(window));
     if (owner == nullptr || owner->input_ == nullptr || key < 0) {
         return;
+    }
+
+    // --- Temporary diagnostics: log WASD key events ---
+    if (key == GLFW_KEY_W || key == GLFW_KEY_A || key == GLFW_KEY_S || key == GLFW_KEY_D) {
+        engine::core::Logger::info(
+            "KeyEvent key=" + std::to_string(key) + " action=" + std::to_string(action));
     }
 
     if (key < static_cast<int>(owner->input_->keys_.size())) {

@@ -28,11 +28,11 @@ void OceanScenario::onAttach() {
     environmentState_.ambientStrength = 0.18f;
     environmentState_.sunIntensity    = 1.4f;
 
-    // Keep ocean animation visibly active on attach.
-    oceanContent_.waveAmplitude = 5.0f;
-    oceanContent_.waveOmega     = 0.08f;
-    oceanContent_.wavePhi       = 2.2f;
+    // Fake water (video): fBm loop configured via OceanSceneContent defaults.
 
+    // Keep the FFT pipeline initialized in the background for the later
+    // FFT phase; it does not feed the mesh while fake water is active.
+    oceanFFT_.initialize();
     oceanContent_.initialize(assetManager_);
     environmentRenderer_.initialize(width_, height_);
     sunRenderer_.initialize(width_, height_);
@@ -48,11 +48,19 @@ void OceanScenario::onDetach() {
     sunRenderer_.shutdown();
     environmentRenderer_.shutdown();
     oceanContent_.shutdown();
+    oceanFFT_.shutdown();
 }
 
 void OceanScenario::onUpdate(const float deltaTime) {
     time_ += deltaTime;
     environmentState_.update(deltaTime);
+
+    // Recompute the initial spectrum (only meaningful when parameters change,
+    // but harmless per-frame at 512x512 for now).
+    oceanFFT_.update(time_, deltaTime);
+
+    // NOTE: while the Sum-of-Sines fake water is active, the FFT maps are NOT
+    // fed to the mesh. setFFTTextures will be re-enabled in the FFT phase.
 }
 
 void OceanScenario::onRender(engine::renderer::RenderContext& context) {
@@ -95,6 +103,14 @@ void OceanScenario::onRender(engine::renderer::RenderContext& context) {
     context.registerTexture("environment.sun",        sunRenderer_.textureId());
     context.addDebugView({"Ocean: Sky",     environmentRenderer_.textureId()});
     context.addDebugView({"Ocean: Sun",     sunRenderer_.textureId()});
+    context.addDebugView({"Ocean: Initial Spectrum",     oceanFFT_.spectrumVisualTexture()});
+    context.addDebugView({"Ocean: Displacement Spectrum", oceanFFT_.displacementSpectrumTexture()});
+    context.addDebugView({"Ocean: Slope Spectrum",        oceanFFT_.slopeSpectrumTexture()});
+    context.addDebugView({"Ocean: Displacement Map",      oceanFFT_.displacementMapVisualTexture()});
+    context.addDebugView({"Ocean: Displacement Map (Raw)", oceanFFT_.displacementMapTexture()});
+
+    // Feed the active skybox cubemap to the ocean shader for reflections.
+    oceanContent_.setEnvironmentCubemap(environmentRenderer_.currentCubemapId());
 
     // --- Forward HDR pass (ocean mesh) ---
     hdrSceneBuffer_.bind();
@@ -152,9 +168,27 @@ void OceanScenario::buildControls(ScenarioControlsBuilder& builder) const {
     builder.addToggle("animate_time",  "Animate Time",       environmentState_.animateTime);
     builder.addSliderFloat("time_scale",    "Time Scale",         environmentState_.timeScale,    0.0f, 0.1f);
     builder.addSliderFloat("sun_intensity", "Sun Intensity",      environmentState_.sunIntensity, 0.1f, 4.0f);
-    builder.addSliderFloat("wave_amp",      "Wave Amplitude",     oceanContent_.waveAmplitude,    0.0f, 8.0f);
-    builder.addSliderFloat("wave_omega",    "Wave Omega",         oceanContent_.waveOmega,        0.005f, 0.20f);
-    builder.addSliderFloat("wave_phi",      "Wave Phi",           oceanContent_.wavePhi,          0.0f, 4.0f);
+
+    // fBm wave field (video steps 1-4).
+    builder.addSliderFloat("wave_sharpness", "Wave Sharpness", oceanContent_.waveSharpness, 0.0f, 3.0f);
+    builder.addSliderFloat("fbm_octaves", "fBm Octaves", static_cast<float>(oceanContent_.fbmOctaves), 1.0f, 24.0f);
+    builder.addSliderFloat("fbm_amp", "fBm Amp", oceanContent_.fbmAmplitude, 0.0f, 2.0f);
+    builder.addSliderFloat("fbm_freq", "fBm Freq", oceanContent_.fbmFrequency, 0.01f, 0.5f);
+    builder.addSliderFloat("fbm_freq_scale", "fBm Freq x", oceanContent_.fbmFreqScale, 1.0f, 1.5f);
+    builder.addSliderFloat("fbm_amp_scale", "fBm Amp x", oceanContent_.fbmAmpScale, 0.5f, 0.95f);
+
+    // Domain warping (step 4).
+    builder.addSliderFloat("warp_strength", "Domain Warp", oceanContent_.warpStrength, 0.0f, 8.0f);
+
+    // Per-pixel detail (step 5b).
+    builder.addSliderFloat("detail_octaves", "Detail Octaves", static_cast<float>(oceanContent_.detailOctaves), 0.0f, 12.0f);
+    builder.addSliderFloat("detail_freq", "Detail Freq", oceanContent_.detailFrequency, 0.5f, 30.0f);
+    builder.addSliderFloat("detail_amp", "Detail Amp", oceanContent_.detailAmplitude, 0.0f, 0.5f);
+    builder.addSliderFloat("detail_speed", "Detail Speed", oceanContent_.detailSpeed, 0.0f, 3.0f);
+
+    // Distance fog (step 6).
+    builder.addSliderFloat("fog_density", "Fog Density", oceanContent_.fogDensity, 0.0f, 0.02f);
+    builder.addSliderFloat("fog_height", "Fog Height", oceanContent_.fogHeightFactor, 1.0f, 60.0f);
 }
 
 void OceanScenario::applyControlChange(const ScenarioControlChange& change) {
@@ -164,12 +198,32 @@ void OceanScenario::applyControlChange(const ScenarioControlChange& change) {
         environmentState_.timeScale = change.floatValue;
     } else if (change.id == "sun_intensity") {
         environmentState_.sunIntensity = change.floatValue;
-    } else if (change.id == "wave_amp") {
-        oceanContent_.waveAmplitude = change.floatValue;
-    } else if (change.id == "wave_omega") {
-        oceanContent_.waveOmega = change.floatValue;
-    } else if (change.id == "wave_phi") {
-        oceanContent_.wavePhi = change.floatValue;
+    } else if (change.id == "wave_sharpness") {
+        oceanContent_.waveSharpness = change.floatValue;
+    } else if (change.id == "fbm_octaves") {
+        oceanContent_.fbmOctaves = static_cast<int>(change.floatValue);
+    } else if (change.id == "fbm_amp") {
+        oceanContent_.fbmAmplitude = change.floatValue;
+    } else if (change.id == "fbm_freq") {
+        oceanContent_.fbmFrequency = change.floatValue;
+    } else if (change.id == "fbm_freq_scale") {
+        oceanContent_.fbmFreqScale = change.floatValue;
+    } else if (change.id == "fbm_amp_scale") {
+        oceanContent_.fbmAmpScale = change.floatValue;
+    } else if (change.id == "warp_strength") {
+        oceanContent_.warpStrength = change.floatValue;
+    } else if (change.id == "detail_octaves") {
+        oceanContent_.detailOctaves = static_cast<int>(change.floatValue);
+    } else if (change.id == "detail_freq") {
+        oceanContent_.detailFrequency = change.floatValue;
+    } else if (change.id == "detail_amp") {
+        oceanContent_.detailAmplitude = change.floatValue;
+    } else if (change.id == "detail_speed") {
+        oceanContent_.detailSpeed = change.floatValue;
+    } else if (change.id == "fog_density") {
+        oceanContent_.fogDensity = change.floatValue;
+    } else if (change.id == "fog_height") {
+        oceanContent_.fogHeightFactor = change.floatValue;
     }
 }
 

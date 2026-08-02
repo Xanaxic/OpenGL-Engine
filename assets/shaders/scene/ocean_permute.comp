@@ -1,0 +1,57 @@
+#version 430 core
+
+// ---------------------------------------------------------------------------
+// Post-IFFT processing — Gikster "Oceans" Step 4 (permute + unpack).
+//
+// After the 2D IFFT, the packed spectra hold spatial-domain (real) data:
+//   displacement RG = D_x      (horizontal X displacement)
+//   displacement BA = D_y      (height)
+//   displacement BA.g = dDz/dx (used for slope, unused here)
+//   slope         RG = (dDy/dx, dDy/dz)
+//   slope         BA = (dDx/dx, dDz/dz)
+//
+// Steps performed here:
+//   1. Scale by 1/N² (IFFT normalization).
+//   2. Checkerboard permute: data *= (1 - 2*((x+y)&1)).
+//   3. Extract displacement XYZ and slope XY for normals.
+// ---------------------------------------------------------------------------
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, binding = 0) uniform readonly  image2D uDispResult;   // IFFT result
+layout(rgba16f, binding = 1) uniform readonly  image2D uSlopeResult;  // IFFT result
+layout(rgba16f, binding = 2) uniform writeonly image2D uDisplacementMap;
+layout(rgba16f, binding = 3) uniform writeonly image2D uSlopeMap;
+
+uniform int   uSize;
+uniform float uScale;     // 1/(N*N) IFFT normalization
+uniform vec2  uLambda;    // choppiness scale (default 1,1)
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (id.x >= uSize || id.y >= uSize) {
+        return;
+    }
+
+    // IFFT scale + checkerboard permute (flips sign per texel).
+    float sign = (1.0 - 2.0 * float((id.x + id.y) & 1)) * uScale;
+
+    vec4 disp = imageLoad(uDispResult, id) * sign;
+    vec4 slp  = imageLoad(uSlopeResult, id) * sign;
+
+    // Unpack spatial-domain values (imaginary parts are ~0 after IFFT).
+    float Dx = disp.r;
+    float Dy = disp.b;
+    float Dz = disp.g;
+    vec2  dDy = slp.rg;     // (dDy/dx, dDy/dz)
+    vec2  dD  = slp.ba;     // (dDx/dx, dDz/dz)
+
+    // Displacement: X/Z get choppiness scaling, Y is height.
+    vec3 displacement = vec3(uLambda.x * Dx, Dy, uLambda.y * Dz);
+
+    // Slope for normals.
+    vec2 slopes = dDy / (1.0 + abs(dD * uLambda));
+
+    imageStore(uDisplacementMap, id, vec4(displacement, 1.0));
+    imageStore(uSlopeMap,        id, vec4(slopes, 0.0, 1.0));
+}

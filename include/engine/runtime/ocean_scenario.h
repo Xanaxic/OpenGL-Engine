@@ -6,6 +6,7 @@
 #include "engine/renderer/passes/final_composite_pass.h"
 #include "engine/renderer/sun_renderer.h"
 #include "engine/scene/environment_state.h"
+#include "engine/scene/ocean_fft.h"
 #include "engine/scene/ocean_scene_content.h"
 #include "engine/runtime/scenario.h"
 
@@ -41,6 +42,7 @@ public:
 private:
     engine::asset::AssetManager&         assetManager_;
     engine::scene::EnvironmentState      environmentState_;
+    engine::scene::OceanFFT              oceanFFT_;
     engine::scene::OceanSceneContent     oceanContent_;
     engine::renderer::EnvironmentRenderer environmentRenderer_;
     engine::renderer::SunRenderer        sunRenderer_;

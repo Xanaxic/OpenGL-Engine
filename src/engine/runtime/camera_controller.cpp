@@ -1,6 +1,7 @@
 #include "engine/runtime/camera_controller.h"
 
 #include "engine/core/input.h"
+#include "engine/core/logger.h"
 
 #include <GLFW/glfw3.h>
 
@@ -12,6 +13,26 @@ CameraController::CameraController()
 void CameraController::update(const engine::core::Input& input, const float deltaTime) {
     if (!enabled_ || !input.isSceneInputEnabled()) {
         return;
+    }
+
+    // --- Temporary diagnostics ---
+    {
+        static float lastLog = 0.0f;
+        static bool lastW = false, lastR = false;
+        if (glfwGetTime() - lastLog > 0.5f) {
+            const bool w = input.isKeyDown(GLFW_KEY_W);
+            const bool r = input.isMouseButtonDown(GLFW_MOUSE_BUTTON_RIGHT);
+            if (w != lastW || r != lastR) {
+                lastLog = glfwGetTime();
+                lastW = w;
+                lastR = r;
+                engine::core::Logger::info(
+                    "CamCtrl enabled dt=" + std::to_string(deltaTime) +
+                    " W=" + (w ? "1" : "0") +
+                    " right=" + (r ? "1" : "0") +
+                    " pos=" + std::to_string(camera_.Position.y));
+            }
+        }
     }
 
     const float speedMultiplier = input.isKeyDown(GLFW_KEY_LEFT_SHIFT) ? 2.5f : 1.0f;

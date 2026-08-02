@@ -10,7 +10,7 @@
       "name": "x64-debug",
       "displayName": "x64 Debug",
       "description": "Configure the engine for 64-bit Windows builds with Visual Studio.",
-      "generator": "Visual Studio 18 2026",
+      "generator": "Visual Studio 17 2022",
       "architecture": {
         "value": "x64",
         "strategy": "set"
@@ -26,7 +26,7 @@
       "name": "x64-debug-gizmo",
       "displayName": "x64 Debug Gizmo",
       "description": "Configure the engine for 64-bit Windows builds with ImGuizmo enabled.",
-      "generator": "Visual Studio 18 2026",
+      "generator": "Visual Studio 17 2022",
       "architecture": {
         "value": "x64",
         "strategy": "set"

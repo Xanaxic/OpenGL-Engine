@@ -59,6 +59,8 @@ void EnvironmentRenderer::render(const Camera& camera, const engine::scene::Envi
     shader_->setMat4("uView", view);
     shader_->setFloat("uBlendFactor", environmentState.skyboxBlendFactor);
 
+    activeCubemapId_ = cubemaps_[environmentState.currentSkyboxIndex]->id;
+
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_CUBE_MAP, cubemaps_[environmentState.currentSkyboxIndex]->id);
     shader_->setInt("uSkyboxA", 0);
@@ -83,6 +85,10 @@ void EnvironmentRenderer::shutdown() {
 
 unsigned int EnvironmentRenderer::textureId() const {
     return target_.textureId();
+}
+
+unsigned int EnvironmentRenderer::currentCubemapId() const {
+    return activeCubemapId_;
 }
 
 void EnvironmentRenderer::ensureResourcesLoaded() {

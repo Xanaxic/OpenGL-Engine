@@ -1,0 +1,45 @@
+#version 430 core
+
+// ---------------------------------------------------------------------------
+// Ocean data visualization — maps values into a visible [0,1] range for the
+// debug view.
+//   uMode == 0: complex magnitude of spectrum (RG channels)
+//   uMode == 1: height field (G channel of displacement map, e.g. waves)
+// ---------------------------------------------------------------------------
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D uSpectrum;      // RGBA16F
+layout(rgba8, binding = 1) uniform writeonly image2D uVisual;
+
+uniform float uScale;   // amplitude multiplier before compression
+uniform float uGamma;   // display gamma
+uniform int   uMode;    // 0 = spectrum magnitude, 1 = height (G)
+
+void main() {
+    ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(uVisual);
+    if (texel.x >= size.x || texel.y >= size.y) {
+        return;
+    }
+
+    vec4 data = texelFetch(uSpectrum, texel, 0);
+
+    float v;
+    if (uMode == 1) {
+        // Height field: G is the Y displacement. Remap [-amp, +amp] to [0,1].
+        v = clamp(data.g * uScale + 0.5, 0.0, 1.0);
+    } else {
+        vec2 h0 = data.rg;
+        float mag = length(h0) * uScale;
+        v = pow(clamp(mag, 0.0, 1.0), uGamma);
+    }
+
+    // Tint by direction (only meaningful for the spectrum view).
+    vec2 k = vec2(texel) - vec2(size) * 0.5;
+    float angle = atan(k.y, k.x);
+    vec3 tint = 0.5 + 0.5 * vec3(cos(angle), sin(angle), 0.0);
+
+    vec3 color = mix(vec3(v), tint, (uMode == 0) ? v : 0.0);
+    imageStore(uVisual, texel, vec4(color, 1.0));
+}
