@@ -128,6 +128,22 @@ void OceanFftPlanContent::render(SceneRenderMode /*mode*/, Shader& /*shader*/) c
 
 void OceanFftPlanContent::setEnvironmentCubemap(unsigned int cubemapId) {
     environmentCubemap_ = cubemapId;
+    if (cubemapId != 0) {
+        // Compute the top mip level from the base width so reflection LOD
+        // never samples out of range (plan section 39: lod = roughness *
+        // maxMip). GL_TEXTURE_MAX_LEVEL defaults to 1000 and is not usable.
+        glBindTexture(GL_TEXTURE_CUBE_MAP, cubemapId);
+        GLint w = 0;
+        glGetTexLevelParameteriv(GL_TEXTURE_CUBE_MAP, 0, GL_TEXTURE_WIDTH, &w);
+        glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+        if (w > 0) {
+            int levels = 1;
+            while ((w >> levels) > 0) {
+                ++levels;
+            }
+            maxEnvironmentMip_ = static_cast<float>(levels - 1);
+        }
+    }
 }
 
 void OceanFftPlanContent::renderOcean() const {
@@ -142,14 +158,35 @@ void OceanFftPlanContent::renderOcean() const {
 
     glUseProgram(program_);
 
+    // REQUIRED for tessellation: the mesh is one quad patch per grid cell
+    // (4 control points, see buildMesh). OpenGL's default is 3 (triangle
+    // patches); without this the TCS layout(vertices=4) out reads out of
+    // bounds and the patch geometry is torn into filament cracks.
+    glPatchParameteri(GL_PATCH_VERTICES, 4);
+
     glUniformMatrix4fv(glGetUniformLocation(program_, "uView"),       1, GL_FALSE, glm::value_ptr(view_));
     glUniformMatrix4fv(glGetUniformLocation(program_, "uProjection"), 1, GL_FALSE, glm::value_ptr(projection_));
     glUniform3fv(glGetUniformLocation(program_, "uOceanOrigin"), 1, glm::value_ptr(oceanOrigin_));
 
     glUniform3fv(glGetUniformLocation(program_, "uSunDirection"), 1, glm::value_ptr(sunDirection_));
     glUniform3fv(glGetUniformLocation(program_, "uSunColor"),     1, glm::value_ptr(sunColor_));
-    glUniform3fv(glGetUniformLocation(program_, "uAmbientColor"), 1, glm::value_ptr(ambientColor_));
     glUniform3fv(glGetUniformLocation(program_, "uCameraPos"),    1, glm::value_ptr(cameraPos_));
+
+    // Phase 12 water shading params (plan section 42).
+    glUniform1f(glGetUniformLocation(program_, "uNormalStrength"),      normalStrength);
+    glUniform1f(glGetUniformLocation(program_, "uRoughness"),           roughness);
+    glUniform1f(glGetUniformLocation(program_, "uEnvironmentStrength"), environmentStrength);
+    glUniform1f(glGetUniformLocation(program_, "uWavePeakStrength"),    wavePeakStrength);
+    glUniform1f(glGetUniformLocation(program_, "uViewScatterStrength"), viewScatterStrength);
+    glUniform1f(glGetUniformLocation(program_, "uLightScatterStrength"), lightScatterStrength);
+    glUniform1f(glGetUniformLocation(program_, "uBubbleDensity"),       bubbleDensity);
+    glUniform3fv(glGetUniformLocation(program_, "uBubbleColor"),   1, glm::value_ptr(bubbleColor));
+    glUniform3fv(glGetUniformLocation(program_, "uWaterScatterColor"), 1, glm::value_ptr(waterScatterColor));
+    glUniform1f(glGetUniformLocation(program_, "uFoamStrength"),       foamStrength);
+    glUniform3fv(glGetUniformLocation(program_, "uFoamColor"),    1, glm::value_ptr(foamColor));
+    glUniform1f(glGetUniformLocation(program_, "uFoamRoughnessAdd"),   foamRoughnessAdd);
+    glUniform1f(glGetUniformLocation(program_, "uMaxEnvironmentMip"),  maxEnvironmentMip_);
+    glUniform1i(glGetUniformLocation(program_, "uDebugMode"),          debugShadingMode);
 
     // Tessellation + debug-wave knobs.
     glUniform1f(glGetUniformLocation(program_, "uTessLevel"),     tessLevel);

@@ -43,9 +43,23 @@ public:
     // Direct draw call used by the scenario — bypasses ISceneContent routing.
     void renderOcean() const;
 
-    // Simple water appearance knobs (Phase 12 replaces with the full shading
-    // model from the plan: Fresnel, Beckmann, foam, scatter, ...).
-    glm::vec3 waterColor = glm::vec3(0.02f, 0.35f, 0.45f);
+    // --- Phase 12 water shading knobs (plan section 42) ---
+    // Foam strength stays 0 until Phase 10 fills the dynamic foam field.
+    float normalStrength      = 1.0f;
+    float roughness           = 0.2f;
+    float environmentStrength = 1.0f;
+    float wavePeakStrength    = 1.0f;
+    float viewScatterStrength = 1.0f;
+    float lightScatterStrength = 1.0f;
+    float bubbleDensity       = 0.0f;
+    glm::vec3 bubbleColor     = glm::vec3(0.8f, 0.9f, 1.0f);
+    glm::vec3 waterScatterColor = glm::vec3(0.02f, 0.35f, 0.45f);
+    float foamStrength        = 0.0f;
+    glm::vec3 foamColor       = glm::vec3(0.65f, 0.68f, 0.65f);
+    float foamRoughnessAdd    = 0.4f;
+    // Shading debug view (plan section 44): 0=final 1=normal 2=fresnel
+    // 3=specular 4=scatter 5=env reflection 6=foam
+    int debugShadingMode = 0;
 
     // --- Phase 11a tessellation / debug-wave knobs ---
     float tessLevel     = 4.0f;    // base tessellation far away (plan 33)
@@ -67,6 +81,9 @@ private:
     int indexCount_ = 0;
 
     unsigned int environmentCubemap_ = 0;
+    // Highest mip level of the environment cubemap (drives reflection LOD,
+    // plan section 39). Defaults to 8; updated in setEnvironmentCubemap().
+    float maxEnvironmentMip_ = 8.0f;
 
     glm::mat4 view_{1.0f};
     glm::mat4 projection_{1.0f};

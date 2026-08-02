@@ -160,6 +160,16 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
     builder.addToggle("animate_time",  "Animate Time",  environmentState_.animateTime);
     builder.addSliderFloat("time_scale",    "Time Scale",    environmentState_.timeScale,    0.0f, 0.1f);
     builder.addSliderFloat("sun_intensity", "Sun Intensity", environmentState_.sunIntensity, 0.1f, 4.0f);
+
+    // --- Phase 12 water shading controls (plan section 42) ---
+    builder.addSliderFloat("roughness",        "Roughness",        oceanContent_.roughness,           0.01f, 1.0f);
+    builder.addSliderFloat("normal_strength",  "Normal Strength",  oceanContent_.normalStrength,      0.0f, 3.0f);
+    builder.addSliderFloat("env_strength",     "Env Reflection",   oceanContent_.environmentStrength, 0.0f, 2.0f);
+    builder.addSliderFloat("wave_peak",        "Wave Peak Scatter", oceanContent_.wavePeakStrength,   0.0f, 4.0f);
+    builder.addSliderFloat("foam_strength",    "Foam Strength",    oceanContent_.foamStrength,        0.0f, 1.0f);
+    builder.addChoice(
+        "shading_debug_mode", "Shading Debug", oceanContent_.debugShadingMode,
+        {"Final", "Normal", "Fresnel", "Specular", "Scatter", "Env Reflection", "Foam"});
 }
 
 void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& change) {
@@ -169,6 +179,18 @@ void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& chang
         environmentState_.timeScale = change.floatValue;
     } else if (change.id == "sun_intensity") {
         environmentState_.sunIntensity = change.floatValue;
+    } else if (change.id == "roughness") {
+        oceanContent_.roughness = change.floatValue;
+    } else if (change.id == "normal_strength") {
+        oceanContent_.normalStrength = change.floatValue;
+    } else if (change.id == "env_strength") {
+        oceanContent_.environmentStrength = change.floatValue;
+    } else if (change.id == "wave_peak") {
+        oceanContent_.wavePeakStrength = change.floatValue;
+    } else if (change.id == "foam_strength") {
+        oceanContent_.foamStrength = change.floatValue;
+    } else if (change.id == "shading_debug_mode") {
+        oceanContent_.debugShadingMode = change.intValue;
     }
 }
 
