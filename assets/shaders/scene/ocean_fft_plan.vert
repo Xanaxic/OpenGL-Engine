@@ -47,6 +47,63 @@ uniform float uDebugFreq;
 uniform vec2  uDebugDir;
 uniform float uTime;
 
+// --- Gerstner skeleton swells (real-ocean swell layer, 4 waves) ---
+// MUST stay bit-identical with ocean_fft_plan.frag.
+uniform float uGerstnerScale;   // 0..3, overall layer multiplier
+uniform int   uGerstnerEnabled; // 0 = off (debug sine mode stays pure)
+// Distance fade: without it the far field (past the FFT C1 fade) degenerates
+// into a few giant sine trains — the "rows" look at huge scale.
+uniform float uGerstnerFadeStart;   // 4000
+uniform float uGerstnerFadeEnd;     // 8000
+
+// Giant swell base: two kilometre-scale waves (4000/2500 m, non-integer ratio
+// -> combined period ~20000 m, spanning the whole world without tiling) sit
+// UNDER everything — the sea surface is part of their slope. The wave-train
+// rows (1300/800/300 m, all along the wind 0/8 deg) ride on top and read as
+// parallel crest lines from a 45-degree aerial view; the shorter waves cross
+// them for texture. Steepness of the existing waves is rescaled by 8/6 so
+// their Q*A*k (steep/N) is unchanged after adding the two base waves.
+const int   kGerstnerCount = 8;
+const float kGerstnerLambda[kGerstnerCount] = float[8](1500.0, 900.0, 1300.0, 800.0, 300.0, 180.0, 110.0, 60.0);
+const float kGerstnerAmp[kGerstnerCount]    = float[8](100.0,   70.0,    7.0,   5.5,   6.0,   4.5,   3.0,   2.0);
+const float kGerstnerSteep[kGerstnerCount]  = float[8](  0.20,   0.25,   0.40,  0.47,  2.8,   3.4,   4.2,   3.0); // Q*A*k = steep/N
+const float kGerstnerOmega[kGerstnerCount]  = float[8](0.2027, 0.2617, 0.2178, 0.2776, 0.4532, 0.5852, 0.7485, 1.0135); // sqrt(9.81*2pi/lambda)
+const vec2  kGerstnerDir[kGerstnerCount]    = vec2[8](vec2(1.0000, 0.0000), vec2(0.9903, 0.1392),
+                                                      vec2(1.0000, 0.0000), vec2(0.9962, 0.0872),
+                                                      vec2(1.0000, 0.0000), vec2(0.9659, 0.2588),
+                                                      vec2(0.5736, 0.8192), vec2(0.7071, -0.7071));
+const float kGerstnerPhase0[kGerstnerCount] = float[8](2.2, 5.1, 0.4, 3.1, 0.0, 0.7, 1.4, 2.6);
+
+// Trochoid sign convention matches the FFT choppy layer (packdisplace.comp):
+//   h = A*sin(phase), disp.xz = +Q*A*dir*cos(phase)
+// horizontal displacement LEADS height by 90 deg -> crests compress
+// (d(x+disp)/dx = 1 - Q*A*k*sin < 1 at the crest). The MINUS variant would
+// flatten crests and sharpen troughs (the old bug documented there).
+void gerstner(vec2 xz, float time, out vec3 disp, out vec2 slope) {
+    disp  = vec3(0.0);
+    slope = vec2(0.0);
+    if (uGerstnerEnabled == 0) {
+        return;
+    }
+    for (int i = 0; i < kGerstnerCount; ++i) {
+        const float k = 6.2831853 / kGerstnerLambda[i];
+        const float phase = k * dot(kGerstnerDir[i], xz)
+                          - kGerstnerOmega[i] * time + kGerstnerPhase0[i];
+        const float c = cos(phase);
+        const float qa = kGerstnerSteep[i] / (k * float(kGerstnerCount)); // Q*A = steepness/(k*N)
+        const float amp = kGerstnerAmp[i];
+        disp.x  += qa * kGerstnerDir[i].x * c;
+        disp.z  += qa * kGerstnerDir[i].y * c;
+        disp.y  += amp * sin(phase);
+        slope.x += amp * k * kGerstnerDir[i].x * c;   // dY/dX
+        slope.y += amp * k * kGerstnerDir[i].y * c;   // dY/dZ
+    }
+    const float fade = 1.0 - smoothstep(uGerstnerFadeStart, uGerstnerFadeEnd,
+                                        length(xz - uCameraPos.xz));
+    disp  *= uGerstnerScale * fade;   // geometry AND slope must scale together
+    slope *= uGerstnerScale * fade;
+}
+
 out vec3 vWorldPos;
 flat out float vLodLevel;
 
@@ -86,6 +143,13 @@ vec3 sampleDisplacement(vec2 worldXZ) {
         const float aDisp = 1.0 - smoothstep(uDispFadeStart[c], uDispFadeEnd[c], dist);
         disp += uCascadeWeight[c] * aDisp * d.xyz;
     }
+    // Gerstner skeleton swells on top of the FFT field (SoT-style big waves).
+    // Pure function of (worldXZ, uTime): no texture, no mip, no LOD seams —
+    // evaluated at the morphed position so shared LOD boundaries coincide
+    // bit-exactly. The frag shader applies the identical function.
+    vec3 gDisp; vec2 gSlope;
+    gerstner(worldXZ, uTime, gDisp, gSlope);
+    disp += gDisp;
     return disp;
 }
 

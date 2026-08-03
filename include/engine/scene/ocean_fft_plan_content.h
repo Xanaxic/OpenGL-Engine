@@ -95,7 +95,7 @@ public:
     // glint a small dot (higher values spread the highlight wider).
     // Distance fog density for atmospheric perspective (~0.0015).
     float specNormalStrength = 1.2f;
-    float fogDensity         = 0.0015f;
+    float fogDensity         = 0.0003f;   // SoT: was 0.0015 (1km washed 78% -> 26%)
     // Backlight transmission (research P1): Beer-Lambert absorption (red
     // most) so backlit crests glow green-cyan; strength scales the effect
     // (default 2.0: measured visibility at 1.0 was too subtle).
@@ -106,9 +106,9 @@ public:
     float lightScatterStrength = 1.0f;
     float bubbleDensity       = 0.0f;
     glm::vec3 bubbleColor     = glm::vec3(0.8f, 0.9f, 1.0f);
-    glm::vec3 waterScatterColor = glm::vec3(0.02f, 0.35f, 0.45f);
+    glm::vec3 waterScatterColor = glm::vec3(0.05f, 0.55f, 0.65f);   // SoT bright cyan-teal
     float foamStrength        = 1.0f;
-    glm::vec3 foamColor       = glm::vec3(0.65f, 0.68f, 0.65f);
+    glm::vec3 foamColor       = glm::vec3(0.92f, 0.96f, 0.98f);     // SoT near-white, faint blue tint
     float foamRoughnessAdd    = 0.4f;
     // Shading debug view (plan section 44): 0=final 1=normal 2=fresnel
     // 3=specular 4=scatter 5=env reflection 6=foam 7=LOD level 8=micro normal
@@ -127,12 +127,19 @@ public:
     float microFadeEnd       = 300.0f;
 
     // --- R8: foam distance fade (top-down stripe suppression) ---
-    float foamFadeStart = 1000.0f;
-    float foamFadeEnd   = 3000.0f;
+    float foamFadeStart = 3000.0f;   // SoT: keep foam visible out to 3km
+    float foamFadeEnd   = 8000.0f;   // SoT: full suppression only past 8km
+
+    // --- SoT crest-foam layer (stylized big-wave whitecaps) ---
+    float crestFoamStrength   = 1.0f;
+    float crestFoamThreshold  = 1.0f;
+    float crestFoamMinSlope   = 0.35f;
+    float crestFoamMaxSlope   = 0.9f;
+    float crestFoamNoiseScale = 0.1f;
 
     // --- Quadtree LOD knobs ---
-    float lodDistanceFactor = 8.0f;   // k: tile subdivides while dist(center) < size*k
-    int   lodGridCells      = 16;     // cells per tile edge: 16 (17x17 verts) or 32 (33x33)
+    float lodDistanceFactor = 10.0f;  // k: tile subdivides while dist(center) < size*k
+    int   lodGridCells      = 32;     // cells per tile edge: 16 (17x17 verts) or 32 (33x33)
     bool  lodMorphEnabled   = true;   // CDLOD vertex morph (seamless LOD transitions)
     float lodMorphRange     = 0.5f;   // morph band width, in tile-edge multiples
     // R7: altitude-aware distance metric. alpha in [0,1]: 0 = horizontal
@@ -151,6 +158,19 @@ public:
     // renderOcean() to the shader time so waves keep a sane speed while the
     // world clock can be slowed down separately.
     float timeScale     = 1.0f;
+
+    // --- Gerstner skeleton swells (SoT-style big-wave layer) ---
+    // Six analytic swells (1300/800/300/180/110/60 m) on top of the FFT field;
+    // the 1300/800 m pair spans many quadtree tiles (seamless by construction);
+    // see the gerstner() function in the vert/frag shaders (bit-identical
+    // copies). Note: NOT gated by the per-cascade switches (by design).
+    float gerstnerScale   = 1.0f;   // 0-3; overall layer multiplier
+    int   gerstnerEnabled = 1;      // 0 = off (debug sine mode stays pure)
+    // Distance fade: past 12-16 km the analytic giant swells fade so the far
+    // field rests on fog; the fade must NOT start early or the distance view
+    // degenerates back into a few giant sine trains.
+    float gerstnerFadeStart = 12000.0f;
+    float gerstnerFadeEnd   = 16000.0f;
 
     // --- Phase 8a: per-cascade FFT displacement switches ---
     bool cascadeEnabled[4] = {true, true, true, true};
@@ -198,10 +218,10 @@ private:
     float foamCrestGate_ = 0.25f;
     // Phase 8b: per-cascade distance fades (plan 35), defaults match the
     // simulation's tuned values until the scenario syncs them per frame.
-    float dispFadeStart_[4]  = {4000.0f, 1500.0f, 500.0f, 100.0f};
-    float dispFadeEnd_[4]    = {6000.0f, 3000.0f, 1500.0f, 500.0f};
-    float normalFadeStart_[4] = {4000.0f, 1500.0f, 500.0f, 100.0f};
-    float normalFadeEnd_[4]   = {6000.0f, 3000.0f, 1500.0f, 500.0f};
+    float dispFadeStart_[4]  = {4000.0f, 2500.0f, 500.0f, 100.0f};
+    float dispFadeEnd_[4]    = {6000.0f, 6000.0f, 1500.0f, 500.0f};
+    float normalFadeStart_[4] = {4000.0f, 2500.0f, 500.0f, 100.0f};
+    float normalFadeEnd_[4]   = {6000.0f, 6000.0f, 1500.0f, 500.0f};
     int   viewportWidth_  = 1280;
     int   viewportHeight_ = 720;
     // Highest mip level of the environment cubemap (drives reflection LOD,

@@ -39,7 +39,7 @@ public:
         float swell         = 0.3f;
         float alpha         = 0.0f;   // JONSWAP alpha (derived on GPU)
         float peakOmega     = 0.0f;   // JONSWAP peak angular frequency
-        float gamma         = 3.3f;
+        float gamma         = 2.2f;
         float shortWaveFade = 0.25f;
     };
 
@@ -72,7 +72,7 @@ public:
         float fftSize      = static_cast<float>(kFftSize);
         float gravity      = 9.81f;
         float waterDepth   = 200.0f;  // m (plan section 7 initial value)
-        float repeatTime   = 200.0f;  // s (plan section 14)
+        float repeatTime   = 400.0f;  // s (plan section 14; longer = finer phase quantization)
         float timeScale    = 1.0f;
         float seed         = 1.0f;
         float lambdaX      = 1.0f;    // plan section 15
@@ -94,18 +94,20 @@ public:
         //     foam instead of C3-only tiles.
         //   decay 3.0/s: half-life 0.23 s, fast enough to follow the short-
         //     wave rhythm ("burst -> fade" instead of static accumulation).
-        //   threshold 1.0: J < 1 (any compression) produces foam — the
-        //     "det < 1" semantics of Crest; normalized C=(1-J) grades it.
+        //   threshold 1.1: SoT-style big waves — compensate the short-wave
+        //     energy move to the long cascades (C2/C3 foam yield drops) by
+        //     foaming the mild-compression band J in [1, 1.1] as well.
         //   addRate 6.0: steady state F* = addRate*C/decay = 2.0*C.
-        float jacobianThreshold  = 1.0f;
+        float jacobianThreshold  = 1.1f;
         float minimumCompression = 0.0f;
         float foamAddRate        = 6.0f;
         float foamDecayRate      = 3.0f;
-        // Crest height gate: foam only above ~gate*sigma (upper wave part).
-        float foamCrestGate      = 0.5f;
-        float foamColorR         = 0.65f;
-        float foamColorG         = 0.68f;
-        float foamColorB         = 0.65f;
+        // Crest height gate: 0.3 (was 0.5) saturates earlier — wider foam
+        // bands on each crest, the Sea-of-Thieves look.
+        float foamCrestGate      = 0.3f;
+        float foamColorR         = 0.92f;
+        float foamColorG         = 0.96f;
+        float foamColorB         = 0.98f;
         float foamRoughnessAdd   = 0.4f;
     };
 
@@ -121,9 +123,9 @@ public:
         float lightScatterStrength = 1.0f;
         float bubbleDensity       = 0.0f;
         float sunIrradiance       = 1.0f;
-        float waterScatterR       = 0.02f;
-        float waterScatterG       = 0.35f;
-        float waterScatterB       = 0.45f;
+        float waterScatterR       = 0.05f;
+        float waterScatterG       = 0.55f;
+        float waterScatterB       = 0.65f;
         float bubbleR             = 0.8f;
         float bubbleG             = 0.9f;
         float bubbleB             = 1.0f;
@@ -197,10 +199,11 @@ public:
     bool resourceDirty() const { return resourceDirty_; }
 
     // Sea State 0-10 (Beaufort-like storminess). Maps level -> shared
-    // wind/fetch (U = 10+1.5*s m/s, F = (300+60*s) km) and re-derives the
-    // energy scale from the JONSWAP zeroth moment so the significant wave
-    // height follows the growth law:
-    //   s=2 (default) ~ 6 bft, Hs ~ 3.6 m;  s=7 ~ 9 bft storm, Hs ~ 9 m.
+    // wind (U = 10+1.5*s m/s) and fetch (clamped 26-52 km, SoT band) so the
+    // JONSWAP peak wavelength stays in C2 (16-64 m), and re-derives the
+    // energy scale from the JONSWAP zeroth moment with a stylized linear
+    // height law (Hs = min(0.6+1.1*s, 0.21*U^2/g)):
+    //   s=5 (default) ~ 7 bft, Hs ~ 6.1 m;  s=7 ~ 9 bft storm, Hs ~ 8.3 m.
     // Marks the spectrum dirty (plan section 24.1: wind/fetch/scale change
     // requires a rebuild).
     void setSeaState(float level);
@@ -332,10 +335,11 @@ private:
     bool initialized_   = false;
     bool spectrumDirty_ = true;
     bool resourceDirty_ = false;
-    // Sea State 0-10 (Beaufort-like). Default 2 ~ current 6-bft calibration.
-    float seaState_ = 2.0f;
+    // Sea State 0-10 (Beaufort-like). Default 5 (SoT reference: U=17.5 m/s,
+    // Hs ~ 6.1 m — stylized mid-storm look).
+    float seaState_ = 5.0f;
     // R5: secondary crossing wave-system energy ratio (0 = disabled).
-    float secondaryRatio_ = 0.35f;
+    float secondaryRatio_ = 0.45f;
     // Throttle timer for the debug readback (see refreshSpectrumMaxAbs).
     float maxAbsReadTimer_ = 0.0f;
 };

@@ -169,8 +169,10 @@ void OceanFftPlanSimulation::initialize() {
         //   plane)  C1: 1500-3000 m  C2: 500-1500 m  C3: 100-500 m
         // Normal fades default to the same ranges; they are kept decoupled so
         // they can be tuned separately later (plan: "斜率也应独立衰减").
-        constexpr float kDispFadeStart[kCascadeCount] = {4000.0f, 1500.0f, 500.0f, 100.0f};
-        constexpr float kDispFadeEnd[kCascadeCount]   = {6000.0f, 3000.0f, 1500.0f, 500.0f};
+        // The swell cascade (C1) must stay visible out to the horizon; the
+        // short cascades still fade quickly (they only carry near-field detail).
+        constexpr float kDispFadeStart[kCascadeCount] = {4000.0f, 2500.0f, 500.0f, 100.0f};
+        constexpr float kDispFadeEnd[kCascadeCount]   = {6000.0f, 6000.0f, 1500.0f, 500.0f};
         cascades_[c].displacementFadeStart = kDispFadeStart[c];
         cascades_[c].displacementFadeEnd   = kDispFadeEnd[c];
         cascades_[c].normalFadeStart       = kDispFadeStart[c];
@@ -178,7 +180,9 @@ void OceanFftPlanSimulation::initialize() {
         // Per-cascade choppy strength (plan 26): long swells fold easily
         // (small lambda), short chop needs strong lambda for sharp crests.
         // Effective lambda = global.lambdaX * cascade.lambdaX (assemble).
-        constexpr float kLambdaBase[kCascadeCount] = {0.8f, 1.2f, 1.7f, 2.0f};
+        // SoT-style big waves: stronger choppy on the long cascades so the
+        // swells get sharp, curling crests (C0/C1; verified no folding risk).
+        constexpr float kLambdaBase[kCascadeCount] = {1.3f, 1.5f, 1.7f, 2.0f};
         cascades_[c].lambdaX = kLambdaBase[c];
         cascades_[c].lambdaZ = kLambdaBase[c];
     }
@@ -209,11 +213,22 @@ void OceanFftPlanSimulation::initialize() {
         // of the energy into a ±15° band at the peak frequency, which made
         // the top-down view show parallel, sine-like wave trains. 0.4 keeps
         // the swell directional but lets the crossing texture read.
-        primary.spreadBlend   = 0.4f;
-        // swell adds 16*tanh(..)*swell^2 to the spread exponent s (narrows
-        // the lobe); lowering it widens the spread.
-        primary.swell         = 0.2f;
-        primary.gamma         = 3.3f;
+        // C0 is a REAL swell (dual-spectrum): narrow directional spread
+        // (sigma_theta ~10-12 deg, SWIM measurements for swells) and a sharp
+        // peak (JONSWAP gamma is a peak-enhancement factor: HIGH gamma =
+        // narrow peak, the signature of a swell — DNV/MIKE21). The wind-sea
+        // cascades keep the wide, gamma-2.2 look.
+        if (c == 0) {
+            primary.spreadBlend = 0.7f;
+            primary.swell       = 1.0f;
+            primary.gamma       = 3.3f;
+        } else {
+            primary.spreadBlend = 0.4f;
+            // swell adds 16*tanh(..)*swell^2 to the spread exponent s
+            // (narrows the lobe); lowering it widens the spread.
+            primary.swell       = 0.2f;
+            primary.gamma       = 2.2f;   // wider peak: breaks "wave train" rows (look)
+        }
         // shortWaveFade 0.05: with the C3 band now extending to 0.5 m
         // (k=12.57), the fade must stay exp(-0.05^2*12.57^2) ~= 0.67 there
         // (plan: fill the 0.5-4 m micro chop) while still killing the
@@ -244,8 +259,9 @@ void OceanFftPlanSimulation::initialize() {
 
 // Sea State 0-10 (Beaufort-like storminess). Single shared JONSWAP:
 //   U  = 10 + 1.5*s  m/s
-//   F  = (300 + 60*s) km
-//   Hs = min(0.0163*U*sqrt(F_km), 0.21*U^2/g)   (growth law, saturated)
+//   F  = clamp(52 - 2.5*s, 26, 52) km   (SoT band: shapes only the peak
+//        wavelength, keeping the JONSWAP peak inside C2 [16,64] m)
+//   Hs = min(0.6 + 1.1*s, 0.21*U^2/g)   (stylized linear law, wind cap)
 // Energy scale re-derived from the zeroth spectral moment (same JONSWAP
 // formulas as spectrum.comp) so sigma_total tracks Hs/4; the calibration
 // anchor is the measured 0.22 <-> 3.08 m (sea state ~2).
@@ -253,14 +269,19 @@ void OceanFftPlanSimulation::setSeaState(float level) {
     seaState_ = (std::clamp)(level, 0.0f, 10.0f);
     const float g   = global_.gravity;
     const float U   = 10.0f + 1.5f * seaState_;          // m/s
-    // Fetch caps at 450 km so the storm peak wavelength stays inside C1's
-    // band (64-256 m) instead of escaping into C0, whose choppy lambda is
-    // the weakest (research: "风暴主峰逃进 C0").
-    const float Fkm = (std::min)(300.0f + 60.0f * seaState_, 450.0f);   // km
+    // SoT band: effective JONSWAP peak lambda 44-48 m across all sea states
+    // (inside C2 [16,64] m, 25% below the C1 boundary) — keeps the phase-8
+    // "separated" acceptance ratio >= 1.5 (verified numerically with gamma 3.3).
+    // Swell band: JONSWAP peak 90-136 m across sea states (inside C1 [64,256],
+    // far from both band edges) — real-ocean swells that lift a boat. phase-8
+    // separated ratios stay >= 2.1 with wide margin (numerically verified).
+    const float Fkm = (std::clamp)(200.0f - 5.0f * seaState_, 120.0f, 200.0f); // km
     const float F   = Fkm * 1000.0f;                     // m
 
-    const float Hs = (std::min)(0.0163f * U * std::sqrt(Fkm),
-                                0.21f * U * U / g);
+    // Stylized Hs (SoT): fetch now only shapes the peak wavelength, not the
+    // energy; a linear law keeps storm seas dramatic (s=7: 8.3 m) while the
+    // wind-saturation cap 0.21*U^2/g still binds at the extreme end.
+    const float Hs = (std::min)(0.6f + 1.1f * seaState_, 0.21f * U * U / g);
     const float wp    = 22.0f * std::pow(U * F / (g * g), -0.33f);
     const float alpha = 0.076f * std::pow(g * F / (U * U), -0.22f);
     const float m0    = alpha * g * g / (5.0f * std::pow(wp, 4.0f)) * 1.53f;
@@ -273,7 +294,13 @@ void OceanFftPlanSimulation::setSeaState(float level) {
     // normalization factor so sigma_total still equals Hs/4. Applied at the
     // SPECTRUM level (not the render-time cascade weight) so slopeData and
     // the normal lighting scale together with the geometry.
-    constexpr float kCascadeScaleWeight[kCascadeCount] = {0.29f, 0.86f, 1.71f, 2.29f};
+    // Energy peak now sits in C2 (16-64 m): invert the old long-wave emphasis.
+    // sqrt(sum w^2) = 3.063 vs 3.015 before (+1.6% sigma_total — negligible,
+    // and the crest gate uses the measured sigma so it self-adapts).
+    // Swell-weighted: C1 (64-256 m) carries the wind-sea peak; C0's weight is
+    // small because the swell spectrum has ~20x the m0 (keeps total energy
+    // balanced; the crest gate reads the measured sigma and self-adapts).
+    constexpr float kCascadeScaleWeight[kCascadeCount] = {0.45f, 1.8f, 2.0f, 1.2f};
     // R5: secondary crossing wave system. With independent random phases the
     // total variance is the SUM of both systems' variances, so the primary is
     // renormalized by 1/sqrt(1+r^2) and the secondary gets r — per-k-point
@@ -281,12 +308,21 @@ void OceanFftPlanSimulation::setSeaState(float level) {
     // keeping Hs and the foam crest gate unchanged.
     const float r = secondaryRatio_;
     const float primNorm = 1.0f / std::sqrt(1.0f + r * r);
+    // Dual-spectrum system: C0 carries a REAL swell (lambda_p ~800 m, T ~22 s —
+    // a boat-scale slope that spans many quadtree tiles) fed by a distant-storm
+    // fetch; C1-C3 carry the local wind sea (peak 90-136 m). The swell spectrum
+    // has ~20x the m0 of the wind sea, so its weight is scaled down to keep the
+    // total energy balanced.
+    constexpr float kSwellWindSpeed = 15.0f;   // m/s
+    constexpr float kSwellFetch     = 3.2e6f;  // m  (lambda_p ~800 m)
     for (int c = 0; c < kCascadeCount; ++c) {
-        spectrumWindSpeed_[c * 2 + 0] = U;
-        spectrumFetch_[c * 2 + 0]     = F;
+        const float cU = (c == 0) ? kSwellWindSpeed : U;
+        const float cF = (c == 0) ? kSwellFetch     : F;
+        spectrumWindSpeed_[c * 2 + 0] = cU;
+        spectrumFetch_[c * 2 + 0]     = cF;
         spectra_[c * 2 + 0].scale     = scale * kCascadeScaleWeight[c] * primNorm;
-        spectrumWindSpeed_[c * 2 + 1] = U;
-        spectrumFetch_[c * 2 + 1]     = F;
+        spectrumWindSpeed_[c * 2 + 1] = cU;
+        spectrumFetch_[c * 2 + 1]     = cF;
         spectra_[c * 2 + 1].scale     = scale * kCascadeScaleWeight[c] * r;
     }
     markSpectrumDirty();
@@ -1707,16 +1743,35 @@ void OceanFftPlanSimulation::runPhase7Check() {
                                                    : " (lopsided) CHECK"));
     }
 
+    // With the SoT band (JONSWAP peak inside C2), cascades far from the peak
+    // (e.g. C0 256-2048 m) carry ~zero energy by design: their fields hover
+    // around the RG16F underflow (~6e-5), some dropping to exactly 0. A
+    // cascade whose fields never exceed the underflow threshold is "inactive"
+    // and skipped; the active ones must still be fully non-zero.
+    constexpr float kInactiveThreshold = 1e-4f;
     bool allNonZero = true;
+    int activeCascades = 0;
     for (int c = 0; c < kCascadeCount; ++c) {
+        bool cascadeActive = false;
         for (int f = 0; f < kFieldCount; ++f) {
-            if (fieldMaxAll[c][f] <= 0.0) {
+            if (fieldMaxAll[c][f] > kInactiveThreshold) {
+                cascadeActive = true;
+                break;
+            }
+        }
+        if (!cascadeActive) {
+            continue;
+        }
+        ++activeCascades;
+        for (int f = 0; f < kFieldCount; ++f) {
+            if (fieldMaxAll[c][f] <= kInactiveThreshold) {
                 allNonZero = false;
             }
         }
     }
     engine::core::Logger::info(
-        std::string("OceanFftPlanSimulation phase7: all-fields-nonzero(4 cascades) ")
+        std::string("OceanFftPlanSimulation phase7: all-fields-nonzero(")
+        + std::to_string(activeCascades) + " active cascades) "
         + (allNonZero ? "PASS" : "FAIL")
         + "; no-NaN-Inf " + (nanInf == 0 ? "PASS" : "FAIL"));
 

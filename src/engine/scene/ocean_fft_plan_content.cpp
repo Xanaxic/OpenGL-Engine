@@ -295,6 +295,7 @@ void OceanFftPlanContent::renderOcean() const {
     glUniform1f(glGetUniformLocation(program_, "uFoamRoughnessAdd"),   foamRoughnessAdd);
     glUniform1f(glGetUniformLocation(program_, "uMaxEnvironmentMip"),  maxEnvironmentMip_);
     glUniform1i(glGetUniformLocation(program_, "uDebugMode"),          debugShadingMode);
+    glUniform1f(glGetUniformLocation(program_, "uWavePeakStrength"), wavePeakStrength);
 
     // R6: micro-scale fBm detail normals.
     glUniform1i(glGetUniformLocation(program_, "uMicroDetail"),   microDetailEnabled);
@@ -310,6 +311,13 @@ void OceanFftPlanContent::renderOcean() const {
     glUniform1f(glGetUniformLocation(program_, "uFoamFadeStart"), foamFadeStart);
     glUniform1f(glGetUniformLocation(program_, "uFoamFadeEnd"),   foamFadeEnd);
 
+    // SoT crest-foam layer.
+    glUniform1f(glGetUniformLocation(program_, "uCrestFoamStrength"),   crestFoamStrength);
+    glUniform1f(glGetUniformLocation(program_, "uCrestFoamThreshold"),  crestFoamThreshold);
+    glUniform1f(glGetUniformLocation(program_, "uCrestFoamMinSlope"),   crestFoamMinSlope);
+    glUniform1f(glGetUniformLocation(program_, "uCrestFoamMaxSlope"),   crestFoamMaxSlope);
+    glUniform1f(glGetUniformLocation(program_, "uCrestFoamNoiseScale"), crestFoamNoiseScale);
+
     // Quadtree LOD + debug-wave knobs.
     glUniform1f(glGetUniformLocation(program_, "uTime"),          time_ * timeScale);
     glUniform1i(glGetUniformLocation(program_, "uDebugWaves"),    debugWaves);
@@ -321,6 +329,11 @@ void OceanFftPlanContent::renderOcean() const {
     glUniform1f(glGetUniformLocation(program_, "uLodMorphRange"), lodMorphRange);
     // R7: altitude-aware distance metric (shared by vert mipLod/fade + frag fades).
     glUniform1f(glGetUniformLocation(program_, "uLodAltitudeBlend"), lodAltitudeBlend);
+    // Gerstner skeleton swells.
+    glUniform1f(glGetUniformLocation(program_, "uGerstnerScale"),   gerstnerScale);
+    glUniform1i(glGetUniformLocation(program_, "uGerstnerEnabled"), gerstnerEnabled);
+    glUniform1f(glGetUniformLocation(program_, "uGerstnerFadeStart"), gerstnerFadeStart);
+    glUniform1f(glGetUniformLocation(program_, "uGerstnerFadeEnd"),   gerstnerFadeEnd);
 
     // Phase 8a/8c: FFT displacement + slope sampling (texture units 1 and 2;
     // unit 0 is the environment cubemap below).

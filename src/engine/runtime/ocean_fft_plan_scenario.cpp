@@ -66,9 +66,12 @@ void OceanFftPlanScenario::onRender(engine::renderer::RenderContext& context) {
     }
 
     if (firstFrame_) {
-        camera->Position = glm::vec3(0.0f, 18.0f, 60.0f);
-        camera->Yaw      = -90.0f;
-        camera->Pitch    = -18.0f;
+        // 45-degree aerial view: the camera is left completely alone (the
+        // user flies it); this starting pose shows the wave trains the way
+        // the user asked — rows of big swells from above.
+        camera->Position = glm::vec3(0.0f, 60.0f, 60.0f);
+        camera->Yaw      = -135.0f;
+        camera->Pitch    = -45.0f;
         camera->ProcessMouseMovement(0.0f, 0.0f); // triggers updateCameraVectors
         firstFrame_ = false;
     }
@@ -246,9 +249,13 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
                            oceanFft_.secondaryRatio(), 0.0f, 1.0f);
     // Wave Scale (stylized amplitude, research option C): linear height
     // multiplier on the spectrum amplitude, Sea-of-Thieves style. Storm +
-    // Wave Scale 1.5-2.0 reaches the dramatic 13-18 m seas.
+    // Wave Scale amplifies the whole spectrum (baked at rebuild time).
     builder.addSliderFloat("wave_scale", "Wave Scale", oceanFft_.globalParams().globalAmplitude,
                            0.5f, 3.0f);
+    // --- SoT-style big waves: Gerstner skeleton swells (render layer) ---
+    builder.addToggle("gerstner_enabled", "Gerstner Swells", oceanContent_.gerstnerEnabled == 1);
+    builder.addSliderFloat("gerstner_scale", "Gerstner Scale",
+                           oceanContent_.gerstnerScale, 0.0f, 3.0f);
 
     // --- Phase 8a: per-cascade FFT displacement switches ---
     // Lets each cascade be enabled/disabled individually so the contribution
@@ -263,7 +270,7 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
     builder.addSliderFloat("lambda_x", "Choppy Lambda X", g.lambdaX, 0.0f, 2.0f);
     builder.addSliderFloat("lambda_z", "Choppy Lambda Z", g.lambdaZ, 0.0f, 2.0f);
     builder.addToggle("cascade_0", "Cascade 0 (2048m)", oceanContent_.cascadeEnabled[0]);
-    builder.addToggle("cascade_1", "Cascade 1 (512m)",  oceanContent_.cascadeEnabled[1]);
+    builder.addToggle("cascade_1", "Cascade 1 (swell)", oceanContent_.cascadeEnabled[1]);
     builder.addToggle("cascade_2", "Cascade 2 (128m)",  oceanContent_.cascadeEnabled[2]);
     builder.addToggle("cascade_3", "Cascade 3 (32m)",   oceanContent_.cascadeEnabled[3]);
     builder.addChoice("debug_waves", "Wave Source", oceanContent_.debugWaves,
@@ -312,6 +319,8 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
     // --- R8: foam distance fade ---
     builder.addSliderFloat("foam_fade_start", "Foam Fade Start", oceanContent_.foamFadeStart, 0.0f, 5000.0f);
     builder.addSliderFloat("foam_fade_end",   "Foam Fade End",   oceanContent_.foamFadeEnd,   500.0f, 10000.0f);
+    builder.addSliderFloat("crest_foam_strength",  "Crest Foam",        oceanContent_.crestFoamStrength,  0.0f, 2.0f);
+    builder.addSliderFloat("crest_foam_threshold", "Crest Foam Height", oceanContent_.crestFoamThreshold, 0.2f, 2.0f);
 
     // --- Quadtree LOD controls ---
     builder.addSliderFloat("lod_distance_factor", "LOD Distance Factor",
@@ -336,6 +345,10 @@ void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& chang
         // reads uGlobalAmplitude at rebuild time), so it needs a rebuild.
         oceanFft_.globalParams().globalAmplitude = change.floatValue;
         oceanFft_.markSpectrumDirty();
+    } else if (change.id == "gerstner_enabled") {
+        oceanContent_.gerstnerEnabled = change.boolValue ? 1 : 0;
+    } else if (change.id == "gerstner_scale") {
+        oceanContent_.gerstnerScale = change.floatValue;
     } else if (change.id == "time_scale") {
         environmentState_.timeScale = change.floatValue;
     } else if (change.id == "ocean_time_scale") {
@@ -420,6 +433,10 @@ void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& chang
         oceanContent_.foamFadeStart = change.floatValue;
     } else if (change.id == "foam_fade_end") {
         oceanContent_.foamFadeEnd = change.floatValue;
+    } else if (change.id == "crest_foam_strength") {
+        oceanContent_.crestFoamStrength = change.floatValue;
+    } else if (change.id == "crest_foam_threshold") {
+        oceanContent_.crestFoamThreshold = change.floatValue;
     }
 }
 

@@ -39,6 +39,7 @@ uniform float uFoamStrength;          // global foam intensity multiplier (>=1 a
 uniform vec3  uFoamColor;             // (0.65, 0.68, 0.65)
 uniform float uFoamRoughnessAdd;      // 0.4
 uniform float uMaxEnvironmentMip;     // reflection LOD range
+uniform float uWavePeakStrength;  // 0-4, crest-height backlit scatter
 
 // Debug view selector (plan section 44): 0 = final, 1 = normal,
 // 2 = fresnel, 3 = specular, 4 = scatter, 5 = env reflection, 6 = foam,
@@ -80,6 +81,13 @@ uniform float uMicroFadeEnd;     // distance fade end (m)
 uniform float uFoamFadeStart;
 uniform float uFoamFadeEnd;
 
+// SoT crest-foam layer: height-gated + slope-gated whitecaps on big crests.
+uniform float uCrestFoamStrength;    // 0-2, default 1.0
+uniform float uCrestFoamThreshold;   // height gate in units of uSigmaTotal (1.0)
+uniform float uCrestFoamMinSlope;    // slope gate low  (0.35)
+uniform float uCrestFoamMaxSlope;    // slope gate high (0.9)
+uniform float uCrestFoamNoiseScale;  // world-space noise scale (0.1)
+
 // R7: altitude-aware distance metric (same expression as the vertex shader).
 uniform float uLodAltitudeBlend;
 
@@ -89,6 +97,61 @@ uniform float uDebugAmp;
 uniform float uDebugFreq;
 uniform vec2  uDebugDir;
 uniform float uTime;
+
+// --- Gerstner skeleton swells (real-ocean swell layer, 4 waves) ---
+// MUST stay bit-identical with ocean_fft_plan.vert.
+uniform float uGerstnerScale;   // 0..3, overall layer multiplier
+uniform int   uGerstnerEnabled; // 0 = off (debug sine mode stays pure)
+// Distance fade: without it the far field (past the FFT C1 fade) degenerates
+// into a few giant sine trains — the "rows" look at huge scale.
+uniform float uGerstnerFadeStart;   // 4000
+uniform float uGerstnerFadeEnd;     // 8000
+
+// Giant swell base: two kilometre-scale waves (4000/2500 m, non-integer ratio
+// -> combined period ~20000 m, spanning the whole world without tiling) sit
+// UNDER everything — the sea surface is part of their slope. The wave-train
+// rows (1300/800/300 m, all along the wind 0/8 deg) ride on top and read as
+// parallel crest lines from a 45-degree aerial view; the shorter waves cross
+// them for texture. Steepness of the existing waves is rescaled by 8/6 so
+// their Q*A*k (steep/N) is unchanged after adding the two base waves.
+const int   kGerstnerCount = 8;
+const float kGerstnerLambda[kGerstnerCount] = float[8](1500.0, 900.0, 1300.0, 800.0, 300.0, 180.0, 110.0, 60.0);
+const float kGerstnerAmp[kGerstnerCount]    = float[8](100.0,   70.0,    7.0,   5.5,   6.0,   4.5,   3.0,   2.0);
+const float kGerstnerSteep[kGerstnerCount]  = float[8](  0.20,   0.25,   0.40,  0.47,  2.8,   3.4,   4.2,   3.0); // Q*A*k = steep/N
+const float kGerstnerOmega[kGerstnerCount]  = float[8](0.2027, 0.2617, 0.2178, 0.2776, 0.4532, 0.5852, 0.7485, 1.0135); // sqrt(9.81*2pi/lambda)
+const vec2  kGerstnerDir[kGerstnerCount]    = vec2[8](vec2(1.0000, 0.0000), vec2(0.9903, 0.1392),
+                                                      vec2(1.0000, 0.0000), vec2(0.9962, 0.0872),
+                                                      vec2(1.0000, 0.0000), vec2(0.9659, 0.2588),
+                                                      vec2(0.5736, 0.8192), vec2(0.7071, -0.7071));
+const float kGerstnerPhase0[kGerstnerCount] = float[8](2.2, 5.1, 0.4, 3.1, 0.0, 0.7, 1.4, 2.6);
+
+// Trochoid sign convention matches the FFT choppy layer (packdisplace.comp):
+//   h = A*sin(phase), disp.xz = +Q*A*dir*cos(phase)
+// horizontal displacement LEADS height by 90 deg -> crests compress.
+void gerstner(vec2 xz, float time, out vec3 disp, out vec2 slope) {
+    disp  = vec3(0.0);
+    slope = vec2(0.0);
+    if (uGerstnerEnabled == 0) {
+        return;
+    }
+    for (int i = 0; i < kGerstnerCount; ++i) {
+        const float k = 6.2831853 / kGerstnerLambda[i];
+        const float phase = k * dot(kGerstnerDir[i], xz)
+                          - kGerstnerOmega[i] * time + kGerstnerPhase0[i];
+        const float c = cos(phase);
+        const float qa = kGerstnerSteep[i] / (k * float(kGerstnerCount)); // Q*A = steepness/(k*N)
+        const float amp = kGerstnerAmp[i];
+        disp.x  += qa * kGerstnerDir[i].x * c;
+        disp.z  += qa * kGerstnerDir[i].y * c;
+        disp.y  += amp * sin(phase);
+        slope.x += amp * k * kGerstnerDir[i].x * c;   // dY/dX
+        slope.y += amp * k * kGerstnerDir[i].y * c;   // dY/dZ
+    }
+    const float fade = 1.0 - smoothstep(uGerstnerFadeStart, uGerstnerFadeEnd,
+                                        length(xz - uCameraPos.xz));
+    disp  *= uGerstnerScale * fade;   // geometry AND slope must scale together
+    slope *= uGerstnerScale * fade;
+}
 
 const float kWaterEta = 1.33;
 const float kF0       = 0.020;
@@ -197,6 +260,15 @@ void fftField(vec2 worldXZ, out vec3 disp, out vec2 slope, out float foam) {
         slope += uSlopeWeight[c] * aNorm * s;
     }
 
+    // Gerstner skeleton swells (identical function/params as the vertex
+    // shader). This single insert keeps THREE things consistent: foam
+    // advection below (disp.xz), the crest gate further down (disp.y — white
+    // water lands on the big swell crests), and the slope normals.
+    vec3 gDisp; vec2 gSlope;
+    gerstner(worldXZ, uTime, gDisp, gSlope);
+    disp  += gDisp;
+    slope += gSlope;
+
     const vec2 advXZ = worldXZ - uFoamAdvection * disp.xz;
     for (int c = 0; c < 4; ++c) {
         if (uCascadeEnabled[c] == 0) {
@@ -209,6 +281,22 @@ void fftField(vec2 worldXZ, out vec3 disp, out vec2 slope, out float foam) {
     }
     foam = clamp(foam - uFoamBias, 0.0, 1.0);
     foam *= smoothstep(0.0, uFoamCrestGate * max(uSigmaTotal, 1e-4), disp.y);
+
+    // --- SoT crest-foam layer: total height (FFT+Gerstner) x steep face x
+    // animated noise. Advected at the water-parcel position so foam trails
+    // ride the waves; drift terms make the foam edge shimmer. ---
+    {
+        const float hLo = uCrestFoamThreshold * uSigmaTotal;
+        const float heightGate = smoothstep(hLo, hLo * 2.0, disp.y);
+        const float steepGate  = smoothstep(uCrestFoamMinSlope, uCrestFoamMaxSlope, length(slope));
+        const vec2  advXZ = worldXZ - 0.5 * disp.xz;
+        const float n1 = microValueNoise(advXZ * uCrestFoamNoiseScale - vec2(0.0, uTime * 0.10));
+        const float n2 = microValueNoise(advXZ * uCrestFoamNoiseScale * 3.0 - vec2(0.0, uTime * 0.16));
+        const float crestFoam = heightGate * steepGate
+                              * (0.45 + 0.55 * n1) * (0.8 + 0.2 * n2);
+        foam = max(foam, crestFoam * uCrestFoamStrength);   // max, not add
+    }
+
     // R8: distance fade on true 3D eye distance (top-down stripe suppression).
     foam *= 1.0 - smoothstep(uFoamFadeStart, uFoamFadeEnd,
                              length(vec3(worldXZ.x, 0.0, worldXZ.y) - uCameraPos));
@@ -308,6 +396,10 @@ void main() {
     float k2 = uViewScatterStrength * ndv * ndv;
     float k3 = uLightScatterStrength * ndl;
     vec3 scatter = (k2 + k3) * uWaterScatterColor * uSunColor;
+    // SoT wave-peak glow (plan 40): k1 = wavePeakStrength * h_p * B * P —
+    // backlit crests glow through the thin water.
+    scatter += hPeak * backlight * peakBack * uWavePeakStrength
+             * uWaterScatterColor * uSunColor;
 
     // --- Backlight transmission (research P1): crest thin-water scatter ---
     const float backlightSoft = max(dot(L, -V), 0.0);
@@ -316,12 +408,16 @@ void main() {
                   * exp(-uAbsorption * 3.0) * uTransmissionStrength;
     scatter += transmit;
 
+    // SoT stylized crest brightening: wave tops lerp toward brighter cyan.
+    const float crestGlow = smoothstep(uSigmaTotal, 2.0 * uSigmaTotal, vWorldPos.y);
+    scatter *= 1.0 + 0.55 * crestGlow;
+
     // Plan: C_bubble = bubbleDensity * bubbleColor (no sun term).
     scatter += uBubbleDensity * uBubbleColor;
 
     // --- Foam blend (plan section 41) ---
     vec3 waterFinal = (1.0 - F) * scatter + specular + reflection;
-    vec3 foamLit = uFoamColor * (0.35 + 0.65 * (0.5 + 0.5 * ndl));
+    vec3 foamLit = uFoamColor * (0.5 + 0.5 * ndl);   // SoT: shadowed 50%, lit 100%
     vec3 color = mix(waterFinal, foamLit, foam);
 
     // --- Distance fog / atmospheric perspective (research P0) ---
