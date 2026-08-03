@@ -1,0 +1,96 @@
+#version 430 core
+
+// ---------------------------------------------------------------------------
+// Phase 7 - Displacement/derivative packing (plan sections 15-18).
+//
+// Reads the time-evolved spectrum H(k,t) (animatedSpectrum, RG = complex)
+// and writes the eight displacement/slope/derivative spectra into fourierData
+// using the two-real-signals-per-complex packing (plan section 17):
+//
+//   packed = A + iB  ->  (A.real - B.imag, A.imag + B.real)
+//   IFFT(packed).real = spatial field A, IFFT(packed).imag = spatial field B
+//
+// fourierData layout per cascade (plan section 18, 2 layers per cascade):
+//   layer c*2+0:  RG = packReal(Dx, Dz)    BA = packReal(Dy, Dxz)
+//   layer c*2+1:  RG = packReal(Sx, Sz)    BA = packReal(Dxx, Dzz)
+//
+// Frequency-domain fields (plan sections 15-16), with H = (hr, hi):
+//   X  = +i*(kx/k)*H   ->  (-hi*kx/k, hr*kx/k)
+//   Z  = +i*(kz/k)*H   ->  (-hi*kz/k, hr*kz/k)
+//   Y  = H
+//   Sx = i*kx*H        ->  (-hi*kx, hr*kx)
+//   Sz = i*kz*H        ->  (-hi*kz, hr*kz)
+//   Dxx = -(kx^2/k)*H, Dzz = -(kz^2/k)*H, Dxz = -(kx*kz/k)*H
+//
+// SIGN NOTE (plan section 15 "符号可整体取反,但波峰挤压方向正确"):
+// With the e^{+ikx} synthesis convention the horizontal displacement must
+// LEAD the height by 90 degrees (Gerstner phase) to compress crests:
+//   h = a*cos(theta)  ->  D = +a*sin(theta),  d(x+D)/dx = 1 - a*k*cos < 1
+// at the crest. The old -i sign produced the OPPOSITE: crests were
+// stretched (rounded) and troughs compressed. The derivative fields Dxx/
+// Dzz/Dxz do NOT flip: dDx/dx <-> ikx*Dx = -(kx^2/k)*H already matches the
+// code below (the current implementation is equivalent to the -ikx
+// convention, which cancels the phase flip).
+//
+// k < 1e-6 stays zero (plan sections 5 and 16). The wavenumber grid matches
+// the spectrum/update passes exactly (zero-centered, deltaK = 2*PI / L_c).
+// ---------------------------------------------------------------------------
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba32f, binding = 0) uniform readonly  image2DArray uAnimatedSpectrum;
+layout(rgba32f, binding = 1) uniform writeonly image2DArray uFourierData;
+
+uniform int   uSpectrumSize;
+uniform int   uCascade;
+uniform float uPhysicalLength;   // L_c (m)
+
+const float PI = 3.141592653589793;
+
+void main() {
+    const ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    if (texel.x >= uSpectrumSize || texel.y >= uSpectrumSize) {
+        return;
+    }
+
+    const float halfN = float(uSpectrumSize) * 0.5;
+    const float deltaK = 2.0 * PI / uPhysicalLength;
+    const vec2 K = (vec2(texel) - vec2(halfN)) * deltaK;
+    const float kLength = length(K);
+
+    const vec2 H = imageLoad(uAnimatedSpectrum, ivec3(texel, uCascade)).rg;
+
+    vec2 Dx  = vec2(0.0), Dz = vec2(0.0), Dy = H;
+    vec2 Sx  = vec2(0.0), Sz = vec2(0.0);
+    vec2 Dxx = vec2(0.0), Dzz = vec2(0.0), Dxz = vec2(0.0);
+    if (kLength > 1e-6) {
+        const float invK = 1.0 / kLength;
+        const float kx = K.x;
+        const float kz = K.y;
+        const float cx = kx * invK;
+        const float cz = kz * invK;
+
+        // Horizontal displacement (plan section 15, Gerstner phase):
+        //   X = +i*(kx/k)*H  ->  (-hi*cx, +hr*cx)   (crest compression)
+        Dx = vec2(-H.y * cx,  H.x * cx);
+        Dz = vec2(-H.y * cz,  H.x * cz);
+
+        // Slopes (plan section 16).
+        Sx = vec2(-H.y * kx, H.x * kx);
+        Sz = vec2(-H.y * kz, H.x * kz);
+
+        // Displacement derivatives (plan section 16).
+        Dxx = vec2(-H.x * kx * cx, -H.y * kx * cx);
+        Dzz = vec2(-H.x * kz * cz, -H.y * kz * cz);
+        Dxz = vec2(-H.x * kx * cz, -H.y * kx * cz);
+    }
+
+    // Two-real-signals packing (plan section 17).
+    const vec2 rg0 = vec2(Dx.x - Dz.y, Dx.y + Dz.x);    // packReal(Dx, Dz)
+    const vec2 ba0 = vec2(Dy.x - Dxz.y, Dy.y + Dxz.x);  // packReal(Dy, Dxz)
+    const vec2 rg1 = vec2(Sx.x - Sz.y, Sx.y + Sz.x);    // packReal(Sx, Sz)
+    const vec2 ba1 = vec2(Dxx.x - Dzz.y, Dxx.y + Dzz.x); // packReal(Dxx, Dzz)
+
+    imageStore(uFourierData, ivec3(texel, uCascade * 2 + 0), vec4(rg0, ba0));
+    imageStore(uFourierData, ivec3(texel, uCascade * 2 + 1), vec4(rg1, ba1));
+}

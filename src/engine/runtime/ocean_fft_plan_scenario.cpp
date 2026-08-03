@@ -28,6 +28,11 @@ void OceanFftPlanScenario::onAttach() {
     environmentState_.enableBloom  = true;
     environmentState_.ambientStrength = 0.18f;
     environmentState_.sunIntensity    = 1.4f;
+    // Diagnostic: force midday so the ocean shading is evaluated under
+    // white sunlight and a bright sky (the default 0.08 is dawn — orange
+    // sun, near-zero ambient, which makes the water look very dark).
+    environmentState_.timeOfDayNormalized = 0.45f;
+    environmentState_.forceRecalculate();
 
     oceanContent_.initialize(assetManager_);
     oceanFft_.initialize();
@@ -96,8 +101,71 @@ void OceanFftPlanScenario::onRender(engine::renderer::RenderContext& context) {
     context.addDebugView({"Ocean FFT: Spectrum Cascade 1", oceanFft_.spectrumVisualTexture(1)});
     context.addDebugView({"Ocean FFT: Spectrum Cascade 2", oceanFft_.spectrumVisualTexture(2)});
     context.addDebugView({"Ocean FFT: Spectrum Cascade 3", oceanFft_.spectrumVisualTexture(3)});
+    // Phase 6: time-evolved spectrum (updates every frame as the phase
+    // rotates; the ring visibly "moves" while the initial spectrum stays
+    // frozen).
+    context.addDebugView({"Ocean FFT: Animated Cascade 0", oceanFft_.animatedSpectrumVisualTexture(0)});
+    context.addDebugView({"Ocean FFT: Animated Cascade 1", oceanFft_.animatedSpectrumVisualTexture(1)});
+    context.addDebugView({"Ocean FFT: Animated Cascade 2", oceanFft_.animatedSpectrumVisualTexture(2)});
+    context.addDebugView({"Ocean FFT: Animated Cascade 3", oceanFft_.animatedSpectrumVisualTexture(3)});
+    // Phase 7: one centered-gray view per packed spatial field, for two
+    // cascade sets — cascade 0 (long waves) and cascade 3 (short waves, the
+    // dense detail that reads best). plan section 45 acceptance:
+    // "每个字段可单独显示".
+    context.addDebugView({"Ocean FFT: Dx (c0)", oceanFft_.fieldVisualTexture(0)});
+    context.addDebugView({"Ocean FFT: Dy (c0)", oceanFft_.fieldVisualTexture(1)});
+    context.addDebugView({"Ocean FFT: Dz (c0)", oceanFft_.fieldVisualTexture(2)});
+    context.addDebugView({"Ocean FFT: Sx (c0)", oceanFft_.fieldVisualTexture(3)});
+    context.addDebugView({"Ocean FFT: Sz (c0)", oceanFft_.fieldVisualTexture(4)});
+    context.addDebugView({"Ocean FFT: Dxx (c0)", oceanFft_.fieldVisualTexture(5)});
+    context.addDebugView({"Ocean FFT: Dzz (c0)", oceanFft_.fieldVisualTexture(6)});
+    context.addDebugView({"Ocean FFT: Dxz (c0)", oceanFft_.fieldVisualTexture(7)});
+    context.addDebugView({"Ocean FFT: Dx (c3)", oceanFft_.fieldVisualTexture(0, 1)});
+    context.addDebugView({"Ocean FFT: Dy (c3)", oceanFft_.fieldVisualTexture(1, 1)});
+    context.addDebugView({"Ocean FFT: Dz (c3)", oceanFft_.fieldVisualTexture(2, 1)});
+    context.addDebugView({"Ocean FFT: Sx (c3)", oceanFft_.fieldVisualTexture(3, 1)});
+    context.addDebugView({"Ocean FFT: Sz (c3)", oceanFft_.fieldVisualTexture(4, 1)});
+    context.addDebugView({"Ocean FFT: Dxx (c3)", oceanFft_.fieldVisualTexture(5, 1)});
+    context.addDebugView({"Ocean FFT: Dzz (c3)", oceanFft_.fieldVisualTexture(6, 1)});
+    context.addDebugView({"Ocean FFT: Dxz (c3)", oceanFft_.fieldVisualTexture(7, 1)});
 
     oceanContent_.setEnvironmentCubemap(environmentRenderer_.currentCubemapId());
+
+    // Phase 8a/8c: feed the FFT simulation output into the surface shader.
+    // Every frame (cheap) so a resource-dirty rebuild's new texture IDs are
+    // picked up automatically.
+    {
+        float lengths[4], dispWeights[4], slopeWeights[4], foamWeights[4];
+        float dispFadeStart[4], dispFadeEnd[4], normFadeStart[4], normFadeEnd[4];
+        for (int i = 0; i < 4; ++i) {
+            const auto& cp = oceanFft_.cascadeParams(i);
+            lengths[i]      = cp.physicalLength;
+            dispWeights[i]  = cp.displacementWeight;
+            slopeWeights[i] = cp.slopeWeight;
+            foamWeights[i]  = cp.foamWeight;
+            dispFadeStart[i]  = cp.displacementFadeStart;
+            dispFadeEnd[i]    = cp.displacementFadeEnd;
+            normFadeStart[i]  = cp.normalFadeStart;
+            normFadeEnd[i]    = cp.normalFadeEnd;
+        }
+        oceanContent_.setOceanSimulationData(oceanFft_.displacementFoamTexture(),
+                                             oceanFft_.slopeDataTexture(),
+                                             lengths, dispWeights, slopeWeights,
+                                             foamWeights);
+        // Phase 8b/8d: distance fades (plan 35), uniformly scaled by the
+        // panel's fadeScale, + viewport height (mip, plan 30).
+        for (int i = 0; i < 4; ++i) {
+            dispFadeStart[i] *= fadeScale_;
+            dispFadeEnd[i]   *= fadeScale_;
+            normFadeStart[i] *= fadeScale_;
+            normFadeEnd[i]   *= fadeScale_;
+        }
+        oceanContent_.setCascadeFades(dispFadeStart, dispFadeEnd,
+                                      normFadeStart, normFadeEnd);
+        oceanContent_.setViewportSize(width_, height_);
+        // Foam total-height crest gate reference (P1-4).
+        oceanContent_.setSigmaTotal(oceanFft_.sigmaTotal());
+    }
 
     // --- Forward HDR pass (ocean mesh) ---
     hdrSceneBuffer_.bind();
@@ -161,12 +229,67 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
     builder.addSliderFloat("time_scale",    "Time Scale",    environmentState_.timeScale,    0.0f, 0.1f);
     builder.addSliderFloat("sun_intensity", "Sun Intensity", environmentState_.sunIntensity, 0.1f, 4.0f);
 
+    // --- Phase 11a/12 controls ---
+    // Ocean wave speed is decoupled from the environment time scale (which
+    // drives the sky and defaults to a slow 0.025).
+    builder.addSliderFloat("ocean_time_scale", "Ocean Time Scale", oceanContent_.timeScale,           0.0f, 4.0f);
+
+    // --- Sea State (storminess) ---
+    // 0-10 Beaufort-like slider; rebuilds the spectrum on change
+    // (plan section 24.1: wind/fetch/scale require a rebuild). s=7 is a
+    // 9-bft storm (Hs ~ 9 m) with heavy whitecaps.
+    builder.addSliderFloat("sea_state", "Sea State 0-10", oceanFft_.seaState(), 0.0f, 10.0f);
+    // Wave Scale (stylized amplitude, research option C): linear height
+    // multiplier on the spectrum amplitude, Sea-of-Thieves style. Storm +
+    // Wave Scale 1.5-2.0 reaches the dramatic 13-18 m seas.
+    builder.addSliderFloat("wave_scale", "Wave Scale", oceanFft_.globalParams().globalAmplitude,
+                           0.5f, 3.0f);
+
+    // --- Phase 8a: per-cascade FFT displacement switches ---
+    // Lets each cascade be enabled/disabled individually so the contribution
+    // of every wavelength band can be inspected (plan 45 Phase 8 acceptance:
+    // "逐层启用时尺度明显不同").
+    // Choppy horizontal displacement strength (plan section 26, range [0,2];
+    // >2 risks excessive folding). lambda is a render-time parameter: it is
+    // applied in the assemble pass each frame and does NOT rebuild the
+    // spectrum (plan section 24.1). Values around 1.2-1.8 give the sharp
+    // wave crests of real seas.
+    auto& g = oceanFft_.globalParams();
+    builder.addSliderFloat("lambda_x", "Choppy Lambda X", g.lambdaX, 0.0f, 2.0f);
+    builder.addSliderFloat("lambda_z", "Choppy Lambda Z", g.lambdaZ, 0.0f, 2.0f);
+    builder.addToggle("cascade_0", "Cascade 0 (2048m)", oceanContent_.cascadeEnabled[0]);
+    builder.addToggle("cascade_1", "Cascade 1 (512m)",  oceanContent_.cascadeEnabled[1]);
+    builder.addToggle("cascade_2", "Cascade 2 (128m)",  oceanContent_.cascadeEnabled[2]);
+    builder.addToggle("cascade_3", "Cascade 3 (32m)",   oceanContent_.cascadeEnabled[3]);
+    builder.addChoice("debug_waves", "Wave Source", oceanContent_.debugWaves,
+                      {"FFT displacement", "Debug sine"});
+
+    // --- Phase 8d: per-cascade synthesis weights + fade scale ---
+    // Render-time parameters (plan 24.1: no spectrum rebuild needed); the
+    // scenario syncs them into the surface shader every frame.
+    const auto& c0 = oceanFft_.cascadeParams(0);
+    const auto& c1 = oceanFft_.cascadeParams(1);
+    const auto& c2 = oceanFft_.cascadeParams(2);
+    const auto& c3 = oceanFft_.cascadeParams(3);
+    builder.addSliderFloat("disp_w_0", "Disp Weight C0", c0.displacementWeight, 0.0f, 2.0f);
+    builder.addSliderFloat("disp_w_1", "Disp Weight C1", c1.displacementWeight, 0.0f, 2.0f);
+    builder.addSliderFloat("disp_w_2", "Disp Weight C2", c2.displacementWeight, 0.0f, 2.0f);
+    builder.addSliderFloat("disp_w_3", "Disp Weight C3", c3.displacementWeight, 0.0f, 2.0f);
+    builder.addSliderFloat("slope_w_0", "Slope Weight C0", c0.slopeWeight, 0.0f, 2.0f);
+    builder.addSliderFloat("slope_w_1", "Slope Weight C1", c1.slopeWeight, 0.0f, 2.0f);
+    builder.addSliderFloat("slope_w_2", "Slope Weight C2", c2.slopeWeight, 0.0f, 2.0f);
+    builder.addSliderFloat("slope_w_3", "Slope Weight C3", c3.slopeWeight, 0.0f, 2.0f);
+    builder.addSliderFloat("fade_scale", "Fade Distance Scale", fadeScale_, 0.25f, 4.0f);
+
     // --- Phase 12 water shading controls (plan section 42) ---
     builder.addSliderFloat("roughness",        "Roughness",        oceanContent_.roughness,           0.01f, 1.0f);
     builder.addSliderFloat("normal_strength",  "Normal Strength",  oceanContent_.normalStrength,      0.0f, 3.0f);
     builder.addSliderFloat("env_strength",     "Env Reflection",   oceanContent_.environmentStrength, 0.0f, 2.0f);
+    builder.addSliderFloat("spec_glint",       "Sun Glint Sharp",  oceanContent_.specNormalStrength, 0.0f, 6.0f);
+    builder.addSliderFloat("fog_density",      "Fog Density",      oceanContent_.fogDensity, 0.0f, 0.01f);
+    builder.addSliderFloat("transmission",     "Crest Transmission", oceanContent_.transmissionStrength, 0.0f, 5.0f);
     builder.addSliderFloat("wave_peak",        "Wave Peak Scatter", oceanContent_.wavePeakStrength,   0.0f, 4.0f);
-    builder.addSliderFloat("foam_strength",    "Foam Strength",    oceanContent_.foamStrength,        0.0f, 1.0f);
+    builder.addSliderFloat("foam_strength",    "Foam Strength",    oceanContent_.foamStrength,        0.0f, 2.0f);
     builder.addChoice(
         "shading_debug_mode", "Shading Debug", oceanContent_.debugShadingMode,
         {"Final", "Normal", "Fresnel", "Specular", "Scatter", "Env Reflection", "Foam"});
@@ -175,8 +298,49 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
 void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& change) {
     if (change.id == "animate_time") {
         environmentState_.animateTime = change.boolValue;
+    } else if (change.id == "sea_state") {
+        oceanFft_.setSeaState(change.floatValue);
+    } else if (change.id == "wave_scale") {
+        // Amplitude multiplier is baked into the spectrum (spectrum.comp
+        // reads uGlobalAmplitude at rebuild time), so it needs a rebuild.
+        oceanFft_.globalParams().globalAmplitude = change.floatValue;
+        oceanFft_.markSpectrumDirty();
     } else if (change.id == "time_scale") {
         environmentState_.timeScale = change.floatValue;
+    } else if (change.id == "ocean_time_scale") {
+        oceanContent_.timeScale = change.floatValue;
+    } else if (change.id == "lambda_x") {
+        oceanFft_.globalParams().lambdaX = change.floatValue;
+    } else if (change.id == "lambda_z") {
+        oceanFft_.globalParams().lambdaZ = change.floatValue;
+    } else if (change.id == "cascade_0") {
+        oceanContent_.cascadeEnabled[0] = change.boolValue;
+    } else if (change.id == "cascade_1") {
+        oceanContent_.cascadeEnabled[1] = change.boolValue;
+    } else if (change.id == "cascade_2") {
+        oceanContent_.cascadeEnabled[2] = change.boolValue;
+    } else if (change.id == "cascade_3") {
+        oceanContent_.cascadeEnabled[3] = change.boolValue;
+    } else if (change.id == "debug_waves") {
+        oceanContent_.debugWaves = change.intValue;
+    } else if (change.id == "disp_w_0") {
+        oceanFft_.cascadeParams(0).displacementWeight = change.floatValue;
+    } else if (change.id == "disp_w_1") {
+        oceanFft_.cascadeParams(1).displacementWeight = change.floatValue;
+    } else if (change.id == "disp_w_2") {
+        oceanFft_.cascadeParams(2).displacementWeight = change.floatValue;
+    } else if (change.id == "disp_w_3") {
+        oceanFft_.cascadeParams(3).displacementWeight = change.floatValue;
+    } else if (change.id == "slope_w_0") {
+        oceanFft_.cascadeParams(0).slopeWeight = change.floatValue;
+    } else if (change.id == "slope_w_1") {
+        oceanFft_.cascadeParams(1).slopeWeight = change.floatValue;
+    } else if (change.id == "slope_w_2") {
+        oceanFft_.cascadeParams(2).slopeWeight = change.floatValue;
+    } else if (change.id == "slope_w_3") {
+        oceanFft_.cascadeParams(3).slopeWeight = change.floatValue;
+    } else if (change.id == "fade_scale") {
+        fadeScale_ = change.floatValue;
     } else if (change.id == "sun_intensity") {
         environmentState_.sunIntensity = change.floatValue;
     } else if (change.id == "roughness") {
@@ -185,6 +349,12 @@ void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& chang
         oceanContent_.normalStrength = change.floatValue;
     } else if (change.id == "env_strength") {
         oceanContent_.environmentStrength = change.floatValue;
+    } else if (change.id == "spec_glint") {
+        oceanContent_.specNormalStrength = change.floatValue;
+    } else if (change.id == "fog_density") {
+        oceanContent_.fogDensity = change.floatValue;
+    } else if (change.id == "transmission") {
+        oceanContent_.transmissionStrength = change.floatValue;
     } else if (change.id == "wave_peak") {
         oceanContent_.wavePeakStrength = change.floatValue;
     } else if (change.id == "foam_strength") {

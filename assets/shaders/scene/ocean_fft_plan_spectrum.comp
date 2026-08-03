@@ -144,25 +144,27 @@ float shortWavesFade(float kLength) {
     return exp(-uShortWaveFade * uShortWaveFade * kLength * kLength);
 }
 
-// --- Raised-cosine cascade band weight (plan section 4) ----------------------
-// Weight = 1 inside [kMin, kMax]; smooth 10% overlap ramps at the edges.
+// --- Complementary raised-cosine cascade band weight (plan section 4) -------
+// Adjacent cascades SHARE one overlap window at each boundary
+// (kMax_c == kMin_{c+1}): the window is [kEdge*(1-0.1), kEdge], the lower
+// cascade uses f(t) and the upper uses f(1-t) (raised cosine satisfies
+// f(t) + f(1-t) = 1), so w_c + w_{c+1} = 1 and sum over cascades ~ 1 at
+// every k (plan: "sum w_c(k) ~= 1"). The low-side support extends 10%
+// BELOW kMin so it matches the previous cascade's high-side window exactly;
+// the old per-cascade 10%-of-bandwidth ramps were independent and peaked
+// sum(w) at 2.0.
 float cascadeBandWeight(float kLength, float kMin, float kMax) {
-    const float overlapFrac = 0.1f;
-    const float kLow  = kMin;
-    const float kHigh = kMax;
-    const float wLow  = (kHigh - kLow) * overlapFrac;
-    const float wHigh = (kHigh - kLow) * overlapFrac;
-
-    float w = 1.0;
-    // Entering from below.
-    if (kLength < kLow + wLow) {
-        const float x = clamp((kLength - kLow) / max(wLow, 1e-6), 0.0, 1.0);
-        w *= 0.5 - 0.5 * cos(PI * x);
-    }
-    // Exiting above.
-    if (kLength > kHigh - wHigh) {
-        const float x = clamp((kLength - (kHigh - wHigh)) / max(wHigh, 1e-6), 0.0, 1.0);
-        w *= 0.5 - 0.5 * cos(PI * (1.0 - x));
+    const float hLow  = 0.1 * kMin;   // shared with cascade c-1's high edge
+    const float hHigh = 0.1 * kMax;   // shared with cascade c+1's low edge
+    float w = 0.0;
+    if (kLength >= kMin - hLow && kLength < kMin) {
+        const float t = (kLength - (kMin - hLow)) / max(hLow, 1e-6);
+        w = 0.5 - 0.5 * cos(PI * t);
+    } else if (kLength <= kMax - hHigh) {
+        w = 1.0;
+    } else if (kLength <= kMax) {
+        const float t = (kLength - (kMax - hHigh)) / max(hHigh, 1e-6);
+        w = 0.5 - 0.5 * cos(PI * (1.0 - t));
     }
     return w;
 }
@@ -184,7 +186,9 @@ void main() {
     const float kMax = 2.0 * PI / uMinWavelength;
 
     vec2 h0 = vec2(0.0);
-    if (kLength >= kMin * 0.9 && kLength <= kMax * 1.1 && kLength > 1e-6) {
+    // Guard matches the complementary weight's support: low side extends 10%
+    // below kMin, high side ends at kMax (the weight is already 0 beyond).
+    if (kLength >= kMin * 0.9 && kLength <= kMax && kLength > 1e-6) {
         const float kAngle = atan(K.y, K.x);
         const float omega = dispersion(kLength);
         const float dOmegadk = dispersionDerivative(kLength);
@@ -212,7 +216,16 @@ void main() {
 
         const float bandScale = s * abs(dOmegadk) / max(kLength, 1e-4)
                               * deltaK * deltaK;
-        const float amplitude = uGlobalAmplitude * uScale
+        // Plan section 22 fixes the inverse-FFT normalization at 1/N^2
+        // (verified by the Phase 4/5 acceptance tests). To keep spatial wave
+        // heights physically correct — std ~ sqrt(sum_k E_k) — the spectral
+        // coefficients must be the discrete Fourier coefficients of the
+        // field, i.e. carry the N^2 factor:
+        //   y(x) = sum_k H_k e^{ikx} / N^2,  H_k = N^2 * xi * sqrt(2 E_k)
+        // Without it the heights shrink by 1/N^2 (~1e-6) and the surface is
+        // invisible (measured 1e-4 with 376 non-zero modes of |H0|~10).
+        const float amplitude = float(uSpectrumSize) * float(uSpectrumSize)
+                              * uGlobalAmplitude * uScale
                               * sqrt(2.0 * max(bandScale, 0.0));
 
         // Deterministic Gaussian random phase (plan section 6): the seed must

@@ -56,6 +56,9 @@ private:
     int   height_     = 720;
     float time_       = 0.0f;
     bool  firstFrame_ = true;
+    // Phase 8d: uniform scale applied to all cascade fade ranges when
+    // syncing into the surface shader (plan section 35 tuning, no rebuild).
+    float fadeScale_  = 1.0f;
 };
 
 }  // namespace engine::runtime

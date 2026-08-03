@@ -25,6 +25,7 @@ public:
     static constexpr int kCascadeCount = 4;
     static constexpr int kSpectraCount = 8;    // cascade * 2 + (0|1)
     static constexpr int kPackedSlices = 8;    // fourierData layers
+    static constexpr int kFieldCount   = 8;    // Dx Dy Dz Sx Sz Dxx Dzz Dxz
 
     // ------------------------------------------------------------------
     // GPU-side spectrum parameters (plan section 3.6 / 42).
@@ -55,6 +56,12 @@ public:
         float displacementFadeEnd   = 0.0f;
         float normalFadeStart       = 0.0f;
         float normalFadeEnd         = 0.0f;
+        // Per-cascade choppy strength (plan 26): long swells need a small
+        // lambda (they fold easily), short chop needs a large one to show
+        // sharp crests. Multiplied by the global lambdaX/lambdaZ in the
+        // assemble pass. No shader reads this SSBO (CPU-only layout).
+        float lambdaX = 1.0f;
+        float lambdaZ = 1.0f;
     };
 
     // ------------------------------------------------------------------
@@ -79,10 +86,22 @@ public:
     // Foam parameters (plan section 29 / 42).
     // ------------------------------------------------------------------
     struct FoamParams {
-        float jacobianThreshold  = 0.75f;
-        float minimumCompression = 0.02f;
-        float foamAddRate        = 1.5f;
-        float foamDecayRate      = 0.35f;
+        // Self-audit tuning: the growth term now scales with dt (frame-rate
+        // independent) and the compression is normalized to [0,1].
+        //   threshold 0.8 + normalized C: mild compression (C2, J~0.78)
+        //     yields weak foam, deep folds (C3) strong foam — multi-cascade
+        //     foam instead of C3-only tiles.
+        //   decay 3.0/s: half-life 0.23 s, fast enough to follow the short-
+        //     wave rhythm ("burst -> fade" instead of static accumulation).
+        //   threshold 1.0: J < 1 (any compression) produces foam — the
+        //     "det < 1" semantics of Crest; normalized C=(1-J) grades it.
+        //   addRate 6.0: steady state F* = addRate*C/decay = 2.0*C.
+        float jacobianThreshold  = 1.0f;
+        float minimumCompression = 0.0f;
+        float foamAddRate        = 6.0f;
+        float foamDecayRate      = 3.0f;
+        // Crest height gate: foam only above ~gate*sigma (upper wave part).
+        float foamCrestGate      = 0.5f;
         float foamColorR         = 0.65f;
         float foamColorG         = 0.68f;
         float foamColorB         = 0.65f;
@@ -129,6 +148,20 @@ public:
     unsigned int spectrumVisualTexture(int cascade) const {
         return cascade >= 0 && cascade < kCascadeCount ? spectrumVisualTex_[cascade] : 0;
     }
+    // Phase 6: time-evolved spectrum visualization (per cascade).
+    unsigned int animatedSpectrumVisualTexture(int cascade) const {
+        return cascade >= 0 && cascade < kCascadeCount ? animatedVisualTex_[cascade] : 0;
+    }
+    // Phase 7: one RGBA8 visualization per packed spatial field per cascade
+    // set: cascadeSet 0 = cascade 0 (long waves), cascadeSet 1 = cascade 3
+    // (short waves, dense detail). Field order 0=Dx 1=Dy 2=Dz 3=Sx 4=Sz
+    // 5=Dxx 6=Dzz 7=Dxz (plan section 45 acceptance: "每个字段可单独显示").
+    static constexpr int kCascadeSetCount = 2;   // {cascade 0, cascade 3}
+    unsigned int fieldVisualTexture(int field, int cascadeSet = 0) const {
+        return field >= 0 && field < kFieldCount && cascadeSet >= 0 && cascadeSet < kCascadeSetCount
+                   ? fieldVisualTex_[cascadeSet * kFieldCount + field]
+                   : 0;
+    }
 
     // Parameter access (edit before the spectrum is rebuilt).
     GlobalParams&   globalParams()   { return global_; }
@@ -157,6 +190,18 @@ public:
     bool spectrumDirty() const { return spectrumDirty_; }
     bool resourceDirty() const { return resourceDirty_; }
 
+    // Sea State 0-10 (Beaufort-like storminess). Maps level -> shared
+    // wind/fetch (U = 10+1.5*s m/s, F = (300+60*s) km) and re-derives the
+    // energy scale from the JONSWAP zeroth moment so the significant wave
+    // height follows the growth law:
+    //   s=2 (default) ~ 6 bft, Hs ~ 3.6 m;  s=7 ~ 9 bft storm, Hs ~ 9 m.
+    // Marks the spectrum dirty (plan section 24.1: wind/fetch/scale change
+    // requires a rebuild).
+    void setSeaState(float level);
+    float seaState() const { return seaState_; }
+    // Total RMS wave height (foam crest gate reference).
+    float sigmaTotal() const { return sigmaTotal_; }
+
     // Returns a human-readable diagnostics string (texture sizes, formats,
     // GL error state) for the Inspector panel.
     std::vector<std::string> resourceReport() const;
@@ -171,9 +216,28 @@ private:
     void buildSpectrumProgram();
     void buildPackProgram();
     void buildFftProgram();
+    void buildUpdateProgram();
+    void buildPackDisplaceProgram();
+    void buildAssembleProgram();
     void buildVisualProgram();
     void dispatchInitialSpectrum();
     void dispatchPackConjugates();
+    // Throttled per-cascade |H0| readback for the debug views (4x16 MB; the
+    // spectrum rebuild runs on every Sea-State slider move, so the readback
+    // must not run per rebuild).
+    void refreshSpectrumMaxAbs();
+    // Phase 6: time evolution of the spectrum (plan section 14). The
+    // timeScale parameter is passed explicitly so the acceptance test can
+    // verify "changing timeScale only changes the speed" without touching
+    // the global parameter.
+    void dispatchUpdateSpectrum(float time, float timeScale);
+    // Phase 7: pack the 8 displacement/slope/derivative spectra into
+    // fourierData (plan sections 15-18).
+    void dispatchPackDisplacements();
+    // Phase 7/10: decode the IFFT output into displacementFoam + slopeData
+    // (plan sections 23, 25-28) and evolve the dynamic foam (plan 29).
+    // deltaTime drives the frame-rate-independent foam decay.
+    void dispatchAssembleMaps(float deltaTime);
 
     // Phase 4/5: run the 2D inverse FFT over `layers` layers of src into dst.
     // size must be a power of two (8..1024); log2 = log2(size). Both passes
@@ -185,14 +249,29 @@ private:
     // Phase 5: one-shot CPU-vs-GPU general 2D IFFT acceptance test (N=8/16/32,
     // then N=1024 with an analytic check). Plan sections 45 & 46.5.
     void runGeneralFftTest();
+    // Phase 6: one-shot time-evolution acceptance test (plan section 45 /
+    // 46.3): t=0 vs t=T_repeat repeatability, continuity for a small dt, and
+    // timeScale-only-changes-speed equivalence.
+    void runTimeEvolutionTest();
+    // Phase 7: one-shot packing/assemble diagnostics — no NaN/Inf, non-zero
+    // fields, foam alpha still 0, and per-field peaks for the debug views.
+    void runPhase7Check();
+    // Phase 8: one-shot cascade-synthesis acceptance (plan section 45):
+    // energy-weighted mean wavelength per cascade — non-empty bands, clearly
+    // distinct scales, no overlap/duplication, peaks inside their bands.
+    void runPhase8Acceptance();
 
     // GL resources (plan section 3)
     unsigned int initialSpectrumTex_  = 0;   // 1024x1024x4 RGBA32F
     unsigned int fourierDataTex_      = 0;   // 1024x1024x8 RGBA32F
+    unsigned int animatedSpectrumTex_ = 0;   // 1024x1024x4 RGBA32F (Phase 6: H(k,t))
     unsigned int displacementFoamTex_ = 0;   // 1024x1024x4 RGBA16F
     unsigned int slopeDataTex_        = 0;   // 1024x1024x4 RG16F
     unsigned int debugDataTex_        = 0;   // 1024x1024x4 RGBA16F
     unsigned int spectrumVisualTex_[kCascadeCount] = {0, 0, 0, 0}; // RGBA8 per cascade
+    unsigned int animatedVisualTex_[kCascadeCount] = {0, 0, 0, 0}; // Phase 6: H(k,t) per cascade
+    // Phase 7: 8 fields x 2 cascade sets {cascade 0, cascade 3}.
+    unsigned int fieldVisualTex_[kFieldCount * kCascadeSetCount] = {};
 
     unsigned int paramsSSBO_ = 0;            // spectrum params (8 * 32 bytes)
     unsigned int globalSSBO_ = 0;            // global params
@@ -203,6 +282,9 @@ private:
     unsigned int visualProgram_ = 0;         // debug visualization compute
     unsigned int spectrumProgram_ = 0;       // Pass A: initial JONSWAP spectrum
     unsigned int packProgram_ = 0;           // Pass B: Hermitian conjugate pack
+    unsigned int updateProgram_ = 0;         // Phase 6: time evolution (Pass 3)
+    unsigned int packDisplaceProgram_ = 0;   // Phase 7: pack 8 spectra -> fourierData
+    unsigned int assembleProgram_ = 0;       // Phase 7: IFFT result -> displacementFoam/slopeData
     unsigned int fftProgram_ = 0;            // Phase 4/5: 1D inverse FFT
 
     // Phase 4/5 scratch textures (1024x1024x8 RGBA32F, work area for the 2D
@@ -220,10 +302,26 @@ private:
     SpectrumParams spectra_[kSpectraCount];
     float spectrumWindSpeed_[kSpectraCount];
     float spectrumFetch_[kSpectraCount];
+    // Per-cascade peak |H0| measured after the last spectrum rebuild; the
+    // debug visualization normalizes its display gain to this (see update()).
+    float spectrumMaxAbs_[kCascadeCount] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // Per-cascade RMS height sigma_c = sqrt(sum|H0|^2 / (2*N^4)), refreshed
+    // with the throttled readback; drives the foam crest gate.
+    float cascadeSigma_[kCascadeCount] = {1.0f, 1.0f, 1.0f, 1.0f};
+    // Total RMS height sqrt(sum sigma_c^2); the TES foam crest gate uses it
+    // so whitecaps land on the TOTAL wave crests (P1-4).
+    float sigmaTotal_ = 1.0f;
+    // Phase 7: per-field peak per cascade (centered-gray debug view gains).
+    float fieldMaxAll_[kCascadeCount][kFieldCount] = {};
+    float fieldMax_[kFieldCount] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
 
     bool initialized_   = false;
     bool spectrumDirty_ = true;
     bool resourceDirty_ = false;
+    // Sea State 0-10 (Beaufort-like). Default 2 ~ current 6-bft calibration.
+    float seaState_ = 2.0f;
+    // Throttle timer for the debug readback (see refreshSpectrumMaxAbs).
+    float maxAbsReadTimer_ = 0.0f;
 };
 
 }  // namespace engine::scene

@@ -126,6 +126,39 @@ void OceanFftPlanContent::render(SceneRenderMode /*mode*/, Shader& /*shader*/) c
     // The scenario calls renderOcean() directly; no render pass invokes this.
 }
 
+void OceanFftPlanContent::setOceanSimulationData(unsigned int displacementFoam,
+                                                 unsigned int slopeData,
+                                                 const float cascadeLengths[4],
+                                                 const float displacementWeights[4],
+                                                 const float slopeWeights[4],
+                                                 const float foamWeights[4]) {
+    displacementFoamTex_ = displacementFoam;
+    slopeDataTex_        = slopeData;
+    for (int i = 0; i < 4; ++i) {
+        cascadeLength_[i]      = cascadeLengths[i];
+        displacementWeight_[i] = displacementWeights[i];
+        slopeWeight_[i]        = slopeWeights[i];
+        foamWeight_[i]         = foamWeights[i];
+    }
+}
+
+void OceanFftPlanContent::setCascadeFades(const float dispFadeStart[4],
+                                          const float dispFadeEnd[4],
+                                          const float normalFadeStart[4],
+                                          const float normalFadeEnd[4]) {
+    for (int i = 0; i < 4; ++i) {
+        dispFadeStart_[i]   = dispFadeStart[i];
+        dispFadeEnd_[i]     = dispFadeEnd[i];
+        normalFadeStart_[i] = normalFadeStart[i];
+        normalFadeEnd_[i]   = normalFadeEnd[i];
+    }
+}
+
+void OceanFftPlanContent::setViewportSize(int width, int height) {
+    viewportWidth_  = width  > 0 ? width  : 1;
+    viewportHeight_ = height > 0 ? height : 1;
+}
+
 void OceanFftPlanContent::setEnvironmentCubemap(unsigned int cubemapId) {
     environmentCubemap_ = cubemapId;
     if (cubemapId != 0) {
@@ -176,9 +209,12 @@ void OceanFftPlanContent::renderOcean() const {
     glUniform1f(glGetUniformLocation(program_, "uNormalStrength"),      normalStrength);
     glUniform1f(glGetUniformLocation(program_, "uRoughness"),           roughness);
     glUniform1f(glGetUniformLocation(program_, "uEnvironmentStrength"), environmentStrength);
-    glUniform1f(glGetUniformLocation(program_, "uWavePeakStrength"),    wavePeakStrength);
+    glUniform1f(glGetUniformLocation(program_, "uSpecNormalStrength"),  specNormalStrength);
+    glUniform1f(glGetUniformLocation(program_, "uFogDensity"),          fogDensity);
     glUniform1f(glGetUniformLocation(program_, "uViewScatterStrength"), viewScatterStrength);
     glUniform1f(glGetUniformLocation(program_, "uLightScatterStrength"), lightScatterStrength);
+    glUniform3fv(glGetUniformLocation(program_, "uAbsorption"), 1, glm::value_ptr(absorption));
+    glUniform1f(glGetUniformLocation(program_, "uTransmissionStrength"), transmissionStrength);
     glUniform1f(glGetUniformLocation(program_, "uBubbleDensity"),       bubbleDensity);
     glUniform3fv(glGetUniformLocation(program_, "uBubbleColor"),   1, glm::value_ptr(bubbleColor));
     glUniform3fv(glGetUniformLocation(program_, "uWaterScatterColor"), 1, glm::value_ptr(waterScatterColor));
@@ -192,11 +228,42 @@ void OceanFftPlanContent::renderOcean() const {
     glUniform1f(glGetUniformLocation(program_, "uTessLevel"),     tessLevel);
     glUniform1f(glGetUniformLocation(program_, "uMaxTessLevel"),  maxTessLevel);
     glUniform1f(glGetUniformLocation(program_, "uTessDistance"),  tessDistance);
-    glUniform1f(glGetUniformLocation(program_, "uTime"),          time_);
+    glUniform1f(glGetUniformLocation(program_, "uTime"),          time_ * timeScale);
     glUniform1i(glGetUniformLocation(program_, "uDebugWaves"),    debugWaves);
     glUniform1f(glGetUniformLocation(program_, "uDebugAmp"),      debugAmp);
     glUniform1f(glGetUniformLocation(program_, "uDebugFreq"),     debugFreq);
     glUniform2f(glGetUniformLocation(program_, "uDebugDir"),      debugDir.x, debugDir.y);
+
+    // Phase 8a/8c: FFT displacement + slope sampling (texture units 1 and 2;
+    // unit 0 is the environment cubemap below).
+    if (displacementFoamTex_ != 0 && slopeDataTex_ != 0) {
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, displacementFoamTex_);
+        glUniform1i(glGetUniformLocation(program_, "uDisplacementFoam"), 1);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, slopeDataTex_);
+        glUniform1i(glGetUniformLocation(program_, "uSlopeData"), 2);
+        glUniform1fv(glGetUniformLocation(program_, "uCascadeLength"), 4, cascadeLength_);
+        glUniform1fv(glGetUniformLocation(program_, "uCascadeWeight"), 4, displacementWeight_);
+        glUniform1fv(glGetUniformLocation(program_, "uSlopeWeight"), 4, slopeWeight_);
+        glUniform1fv(glGetUniformLocation(program_, "uFoamWeight"), 4, foamWeight_);
+        glUniform1f(glGetUniformLocation(program_, "uFoamBias"), foamBias_);
+        glUniform1f(glGetUniformLocation(program_, "uFoamAdvection"), foamAdvection_);
+        glUniform1f(glGetUniformLocation(program_, "uFoamCrestGate"), foamCrestGate_);
+        glUniform1f(glGetUniformLocation(program_, "uSigmaTotal"), sigmaTotal_);
+        // Phase 8b: distance fades + viewport height (mip selection).
+        glUniform1fv(glGetUniformLocation(program_, "uDispFadeStart"), 4, dispFadeStart_);
+        glUniform1fv(glGetUniformLocation(program_, "uDispFadeEnd"), 4, dispFadeEnd_);
+        glUniform1fv(glGetUniformLocation(program_, "uNormalFadeStart"), 4, normalFadeStart_);
+        glUniform1fv(glGetUniformLocation(program_, "uNormalFadeEnd"), 4, normalFadeEnd_);
+        glUniform1f(glGetUniformLocation(program_, "uViewportHeight"),
+                    static_cast<float>(viewportHeight_));
+        int enabled[4];
+        for (int i = 0; i < 4; ++i) {
+            enabled[i] = cascadeEnabled[i] ? 1 : 0;
+        }
+        glUniform1iv(glGetUniformLocation(program_, "uCascadeEnabled"), 4, enabled);
+    }
 
     if (environmentCubemap_ != 0) {
         glActiveTexture(GL_TEXTURE0);

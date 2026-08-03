@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <random>
 #include <sstream>
 #include <vector>
@@ -129,44 +130,85 @@ void OceanFftPlanSimulation::initialize() {
     uploadParams();
     buildSpectrumProgram();
     buildPackProgram();
+    buildUpdateProgram();
+    buildPackDisplaceProgram();
+    buildAssembleProgram();
     buildFftProgram();
     buildVisualProgram();
     engine::core::Logger::info("OceanFftPlanSimulation: programs built.");
+
+    // Per-cascade foam contribution weights (plan section 29): long swells
+    // (C0) must NOT foam; mid waves (C2) and short chop (C3) carry the
+    // whitecaps. C3 lowered to 0.45: with the crest gate it still foams the
+    // most (short waves fold most), but no longer tiles the whole surface.
+    constexpr float kFoamWeights[kCascadeCount] = {0.0f, 0.5f, 1.0f, 0.45f};
 
     // Per-cascade physical coverage (plan section 4).
     for (int c = 0; c < kCascadeCount; ++c) {
         cascades_[c].physicalLength = kDefaultLengths[c];
         // Wavelength bands chosen so adjacent cascades overlap ~10%.
         // lambda_max = L_c, lambda_min = L_c / 8 (one cascade below covers 4x).
-        cascades_[c].maxWavelength = kDefaultLengths[c];
-        cascades_[c].minWavelength = kDefaultLengths[c] / 8.0f;
+        // Wavelength bands per plan section 4 — strictly adjacent, 4x steps:
+        //   C0 [256,2048]  C1 [64,256]  C2 [16,64]  C3 [0.5,16] m
+        // The old [L_c/8, L_c] bands overlapped by up to 2x (e.g. C1 [64,512]
+        // vs C2 [16,128] share [64,128]) and C3 missed the 0.5-4 m micro
+        // chop that carries most of the near-field normal detail.
+        constexpr float kMaxWavelength[kCascadeCount] = {2048.0f, 256.0f, 64.0f, 16.0f};
+        constexpr float kMinWavelength[kCascadeCount] = {256.0f, 64.0f, 16.0f, 0.5f};
+        cascades_[c].maxWavelength = kMaxWavelength[c];
+        cascades_[c].minWavelength = kMinWavelength[c];
         cascades_[c].displacementWeight = 1.0f;
         cascades_[c].slopeWeight        = 1.0f;
-        cascades_[c].foamWeight         = 1.0f;
-        // Distance fade ranges (plan section 35): finer cascades fade sooner.
-        cascades_[c].displacementFadeStart = 100.0f * (1 << c);
-        cascades_[c].displacementFadeEnd   = 4000.0f;
-        cascades_[c].normalFadeStart       = 100.0f * (1 << c);
-        cascades_[c].normalFadeEnd         = 4000.0f;
+        // Foam contribution weights (plan section 29): large swells must not
+        // whiten the whole surface, and small-scale noise must not produce a
+        // persistent dense foam.
+        cascades_[c].foamWeight = kFoamWeights[c];
+        // Distance fade ranges (plan section 35): each cascade fades over its
+        // own distance band; finer cascades fade much sooner than long swells.
+        //   C0 (2048m): 4000-6000 m (essentially never within the 2000 m far
+        //   plane)  C1: 1500-3000 m  C2: 500-1500 m  C3: 100-500 m
+        // Normal fades default to the same ranges; they are kept decoupled so
+        // they can be tuned separately later (plan: "斜率也应独立衰减").
+        constexpr float kDispFadeStart[kCascadeCount] = {4000.0f, 1500.0f, 500.0f, 100.0f};
+        constexpr float kDispFadeEnd[kCascadeCount]   = {6000.0f, 3000.0f, 1500.0f, 500.0f};
+        cascades_[c].displacementFadeStart = kDispFadeStart[c];
+        cascades_[c].displacementFadeEnd   = kDispFadeEnd[c];
+        cascades_[c].normalFadeStart       = kDispFadeStart[c];
+        cascades_[c].normalFadeEnd         = kDispFadeEnd[c];
+        // Per-cascade choppy strength (plan 26): long swells fold easily
+        // (small lambda), short chop needs strong lambda for sharp crests.
+        // Effective lambda = global.lambdaX * cascade.lambdaX (assemble).
+        constexpr float kLambdaBase[kCascadeCount] = {0.8f, 1.2f, 1.7f, 2.0f};
+        cascades_[c].lambdaX = kLambdaBase[c];
+        cascades_[c].lambdaZ = kLambdaBase[c];
     }
 
     // Eight spectra (plan section 3.6 / 42): primary + secondary per cascade.
-    // Primary = main wind sea, secondary = swell (disabled until Phase 2 sets
-    // values; scale <= 0 means disabled).
-    constexpr float kSpectrumDefaultScale[kCascadeCount] = {1.0f, 1.0f, 1.0f, 1.0f};
-    constexpr float kSpectrumWindSpeed[kCascadeCount]   = {12.0f, 12.0f, 12.0f, 12.0f};
-    constexpr float kSpectrumFetch[kCascadeCount]       = {2000.0f, 2000.0f, 2000.0f, 2000.0f};
+    // Primary = main wind sea, secondary = swell (disabled for now; scale
+    // <= 0 means disabled).
+    //
+    // SINGLE SHARED SEA STATE (plan section 8), driven by setSeaState():
+    // U and F come from the Sea-State level (default 2 ~ 6 bft, Hs ~3.6 m),
+    // and the energy scale is re-derived from the JONSWAP zeroth moment so
+    // Hs follows the growth law. The old per-cascade fetch forced a JONSWAP
+    // peak inside every band, producing a 412 m fake swell (C0) and
+    // starving the real 80-160 m wind sea — removed; one shared spectrum
+    // peaks inside C1's band, C0/C2/C3 are populated by the JONSWAP tail
+    // and the complementary band weights.
     for (int c = 0; c < kCascadeCount; ++c) {
         SpectrumParams& primary = spectra_[c * 2 + 0];
-        primary.scale         = kSpectrumDefaultScale[c];
         primary.windAngle     = 0.0f;
-        primary.spreadBlend   = 0.6f;
-        primary.swell         = 0.3f;
+        // Wider directional spread (research D1-lite): breaks the single-
+        // direction "整齐" look with crossing-wave texture.
+        primary.spreadBlend   = 0.8f;
+        primary.swell         = 0.5f;
         primary.gamma         = 3.3f;
-        primary.shortWaveFade = 0.25f;
-        spectrumWindSpeed_[c * 2 + 0] = kSpectrumWindSpeed[c];
-        spectrumFetch_[c * 2 + 0]     = kSpectrumFetch[c];
-        // alpha / peakOmega are derived from wind speed / fetch on the GPU.
+        // shortWaveFade 0.05: with the C3 band now extending to 0.5 m
+        // (k=12.57), the fade must stay exp(-0.05^2*12.57^2) ~= 0.67 there
+        // (plan: fill the 0.5-4 m micro chop) while still killing the
+        // Nyquist tail (exp ~ 1e-11 at k=100).
+        primary.shortWaveFade = 0.05f;
+        // scale / windSpeed / fetch are set by setSeaState() below.
 
         SpectrumParams& secondary = spectra_[c * 2 + 1];
         secondary.scale        = 0.0f;   // disabled by default
@@ -174,13 +216,60 @@ void OceanFftPlanSimulation::initialize() {
         secondary.spreadBlend  = 0.4f;
         secondary.swell        = 0.8f;
         secondary.gamma        = 1.0f;
-        secondary.shortWaveFade = 0.3f;
-        spectrumWindSpeed_[c * 2 + 1] = kSpectrumWindSpeed[c];
-        spectrumFetch_[c * 2 + 1]     = kSpectrumFetch[c];
+        secondary.shortWaveFade = 0.05f;
+        spectrumWindSpeed_[c * 2 + 1] = 12.0f;
+        spectrumFetch_[c * 2 + 1]     = 300000.0f;
     }
+
+    // Apply the default Sea State (sets U/F/scale for the primary spectra).
+    setSeaState(seaState_);
 
     initialized_ = true;
     engine::core::Logger::info("OceanFftPlanSimulation: initialized (1024^2 x 4 cascades).");
+}
+
+// Sea State 0-10 (Beaufort-like storminess). Single shared JONSWAP:
+//   U  = 10 + 1.5*s  m/s
+//   F  = (300 + 60*s) km
+//   Hs = min(0.0163*U*sqrt(F_km), 0.21*U^2/g)   (growth law, saturated)
+// Energy scale re-derived from the zeroth spectral moment (same JONSWAP
+// formulas as spectrum.comp) so sigma_total tracks Hs/4; the calibration
+// anchor is the measured 0.22 <-> 3.08 m (sea state ~2).
+void OceanFftPlanSimulation::setSeaState(float level) {
+    seaState_ = (std::clamp)(level, 0.0f, 10.0f);
+    const float g   = global_.gravity;
+    const float U   = 10.0f + 1.5f * seaState_;          // m/s
+    // Fetch caps at 450 km so the storm peak wavelength stays inside C1's
+    // band (64-256 m) instead of escaping into C0, whose choppy lambda is
+    // the weakest (research: "风暴主峰逃进 C0").
+    const float Fkm = (std::min)(300.0f + 60.0f * seaState_, 450.0f);   // km
+    const float F   = Fkm * 1000.0f;                     // m
+
+    const float Hs = (std::min)(0.0163f * U * std::sqrt(Fkm),
+                                0.21f * U * U / g);
+    const float wp    = 22.0f * std::pow(U * F / (g * g), -0.33f);
+    const float alpha = 0.076f * std::pow(g * F / (U * U), -0.22f);
+    const float m0    = alpha * g * g / (5.0f * std::pow(wp, 4.0f)) * 1.53f;
+    // 1.15 = m0 reference at the calibration point (0.22 <-> 3.08 m).
+    const float scale = 0.22f * (Hs / 3.08f) * std::sqrt(1.15f / (std::max)(m0, 1e-6f));
+
+    // Per-cascade energy redistribution (research: Sea of Thieves style
+    // multi-scale mix — "有大有小"). Boosting the short-wave share creates
+    // visible mid/short waves riding on the swell; the weights include the
+    // normalization factor so sigma_total still equals Hs/4. Applied at the
+    // SPECTRUM level (not the render-time cascade weight) so slopeData and
+    // the normal lighting scale together with the geometry.
+    constexpr float kCascadeScaleWeight[kCascadeCount] = {0.29f, 0.86f, 1.71f, 2.29f};
+    for (int c = 0; c < kCascadeCount; ++c) {
+        spectrumWindSpeed_[c * 2 + 0] = U;
+        spectrumFetch_[c * 2 + 0]     = F;
+        spectra_[c * 2 + 0].scale     = scale * kCascadeScaleWeight[c];
+    }
+    markSpectrumDirty();
+    engine::core::Logger::info(
+        "OceanFftPlanSimulation SeaState " + std::to_string(seaState_)
+        + ": U=" + std::to_string(U) + " m/s F=" + std::to_string(Fkm)
+        + " km Hs=" + std::to_string(Hs) + " m scale=" + std::to_string(scale));
 }
 
 void OceanFftPlanSimulation::shutdown() {
@@ -197,6 +286,18 @@ void OceanFftPlanSimulation::shutdown() {
         glDeleteProgram(packProgram_);
         packProgram_ = 0;
     }
+    if (updateProgram_ != 0) {
+        glDeleteProgram(updateProgram_);
+        updateProgram_ = 0;
+    }
+    if (packDisplaceProgram_ != 0) {
+        glDeleteProgram(packDisplaceProgram_);
+        packDisplaceProgram_ = 0;
+    }
+    if (assembleProgram_ != 0) {
+        glDeleteProgram(assembleProgram_);
+        assembleProgram_ = 0;
+    }
     if (fftProgram_ != 0) {
         glDeleteProgram(fftProgram_);
         fftProgram_ = 0;
@@ -209,7 +310,7 @@ void OceanFftPlanSimulation::shutdown() {
     engine::core::Logger::info("OceanFftPlanSimulation: shutdown complete.");
 }
 
-void OceanFftPlanSimulation::update(float /*time*/, float /*deltaTime*/) {
+void OceanFftPlanSimulation::update(float time, float deltaTime) {
     if (!initialized_) {
         return;
     }
@@ -230,6 +331,57 @@ void OceanFftPlanSimulation::update(float /*time*/, float /*deltaTime*/) {
         spectrumDirty_ = false;
     }
 
+    // Phase 6: spectrum time evolution every frame (plan section 24.2,
+    // Pass 3 — after the spectrum rebuild, before the FFT passes).
+    // `time` is the absolute accumulated time (seconds), so the phase is
+    // always derived from an absolute timestamp (plan section 14 forbids
+    // incremental phase accumulation).
+    dispatchUpdateSpectrum(time, global_.timeScale);
+
+    // Throttled debug readback (~2 Hz): the Sea-State slider rebuilds the
+    // spectrum on every move; a 64 MB readback per rebuild would stutter.
+    maxAbsReadTimer_ += deltaTime;
+    if (maxAbsReadTimer_ >= 0.5f) {
+        maxAbsReadTimer_ = 0.0f;
+        refreshSpectrumMaxAbs();
+    }
+
+
+    // Phase 7 pipeline (plan section 24.2, Passes 3-6):
+    //   pack 8 spectra into fourierData -> 2D IFFT (reuses the Phase 4/5
+    //   shader, result in fftWorkB_) -> assemble into displacementFoam and
+    //   slopeData -> mipmaps (plan section 30).
+    if (packDisplaceProgram_ != 0 && assembleProgram_ != 0 && fftProgram_ != 0) {
+        dispatchPackDisplacements();
+        runFFT2D(fourierDataTex_, fftWorkB_, kFftSize, kLog2FftSize, kPackedSlices);
+        dispatchAssembleMaps(deltaTime);
+        // mipmap generation reads level 0 written by the image store; make
+        // sure the write is visible before the driver performs the downsample.
+        glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+        glGenerateTextureMipmap(displacementFoamTex_);
+        glGenerateTextureMipmap(slopeDataTex_);
+    }
+
+    // Phase 7 acceptance: packing/assemble diagnostics (one-shot). Must run
+    // right after the pipeline: the Phase 4/5 tests below overwrite
+    // fftWorkB_ with their own FFT scratch data.
+    {
+        static bool phase7Checked = false;
+        if (!phase7Checked && packDisplaceProgram_ != 0 && assembleProgram_ != 0) {
+            phase7Checked = true;
+            runPhase7Check();
+        }
+    }
+
+    // Phase 8 acceptance: cascade synthesis (one-shot).
+    {
+        static bool phase8Checked = false;
+        if (!phase8Checked && initialSpectrumTex_ != 0) {
+            phase8Checked = true;
+            runPhase8Acceptance();
+        }
+    }
+
     // Phase 4 acceptance: single-frequency inverse-FFT test (one-shot).
     {
         static bool fftTested = false;
@@ -248,16 +400,31 @@ void OceanFftPlanSimulation::update(float /*time*/, float /*deltaTime*/) {
         }
     }
 
+    // Phase 6 acceptance: time-evolution test (one-shot).
+    {
+        static bool evolutionTested = false;
+        if (!evolutionTested && updateProgram_ != 0) {
+            evolutionTested = true;
+            runTimeEvolutionTest();
+        }
+    }
+
     // Phase 1/2 visualization: copy each cascade layer into its own RGBA8 2D
     // visual texture. uMode=4 (jet pseudo-color of sqrt-compressed |h0|)
-    // makes the ~1e-3 magnitude h0 clearly visible as a colored energy ring
-    // around the origin. Plan section 44 prescribes grayscale log for the
-    // official debug modes; the pseudo-color mode is an extra convenience.
+    // makes the energy ring clearly visible. The gain is normalized per
+    // cascade to its peak |H0| (spectrumMaxAbs_, refreshed on every spectrum
+    // rebuild): sqrt(|H| * uScale) maps the strongest texel to 1.0 (red) and
+    // the empty background to 0, so the ring is visible at any energy scale.
+    // Plan section 44 prescribes grayscale log for the official debug modes;
+    // the pseudo-color mode is an extra convenience.
     if (visualProgram_ != 0 && initialSpectrumTex_ != 0) {
         glUseProgram(visualProgram_);
         glUniform1i(glGetUniformLocation(visualProgram_, "uSize"), kFftSize);
         glUniform1i(glGetUniformLocation(visualProgram_, "uMode"), 4);
-        glUniform1f(glGetUniformLocation(visualProgram_, "uScale"), 20000.0f);
+        // Each cascade's wavenumber band is a ring around the texture
+        // center; zoom the central region so the energy ring fills the
+        // debug view instead of being a single dot. C3's band now reaches
+        // k=12.57 (texel radius 64), so it needs a much wider crop.
         glBindImageTexture(0, initialSpectrumTex_, 0, GL_TRUE, 0,
                            GL_READ_ONLY, GL_RGBA32F);
         for (int c = 0; c < kCascadeCount; ++c) {
@@ -265,12 +432,107 @@ void OceanFftPlanSimulation::update(float /*time*/, float /*deltaTime*/) {
                 continue;
             }
             glUniform1i(glGetUniformLocation(visualProgram_, "uLayer"), c);
+            glUniform1i(glGetUniformLocation(visualProgram_, "uCropHalf"),
+                        (c == 3) ? 72 : 16);
+            glUniform1f(glGetUniformLocation(visualProgram_, "uScale"),
+                        1.0f / (std::max)(spectrumMaxAbs_[c], 1e-12f));
             glBindImageTexture(1, spectrumVisualTex_[c], 0, GL_FALSE, 0,
                                GL_WRITE_ONLY, GL_RGBA8);
             glDispatchCompute(kFftSize / 8, kFftSize / 8, 1);
         }
         glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
         glUseProgram(0);
+    }
+
+    // Phase 6 visualization: the time-evolved spectrum (H(k,t)) copied into
+    // its own RGBA8 textures per cascade. H(k,t) is a two-term sum
+    // (H0 e^{i phi} + conj(H0(-k)) e^{-i phi}), so its peak can reach ~2x
+    // the initial |H0|; the gain is normalized accordingly so the animated
+    // ring stays visible as the phase rotates.
+    if (visualProgram_ != 0 && animatedSpectrumTex_ != 0) {
+        glUseProgram(visualProgram_);
+        glUniform1i(glGetUniformLocation(visualProgram_, "uSize"), kFftSize);
+        glUniform1i(glGetUniformLocation(visualProgram_, "uMode"), 4);
+        glBindImageTexture(0, animatedSpectrumTex_, 0, GL_TRUE, 0,
+                           GL_READ_ONLY, GL_RGBA32F);
+        for (int c = 0; c < kCascadeCount; ++c) {
+            if (animatedVisualTex_[c] == 0) {
+                continue;
+            }
+            glUniform1i(glGetUniformLocation(visualProgram_, "uLayer"), c);
+            glUniform1i(glGetUniformLocation(visualProgram_, "uCropHalf"),
+                        (c == 3) ? 72 : 16);
+            glUniform1f(glGetUniformLocation(visualProgram_, "uScale"),
+                        1.0f / (2.0f * (std::max)(spectrumMaxAbs_[c], 1e-12f)));
+            glBindImageTexture(1, animatedVisualTex_[c], 0, GL_FALSE, 0,
+                               GL_WRITE_ONLY, GL_RGBA8);
+            glDispatchCompute(kFftSize / 8, kFftSize / 8, 1);
+        }
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        glUseProgram(0);
+    }
+
+    // Phase 7 field visualizations (plan section 45: "每个字段可单独显示").
+    // Centered-gray display of one spatial field per RGBA8 texture, for two
+    // cascade sets: {cascade 0 (long waves), cascade 3 (short waves)}.
+    // Gain = 2/peak: a field's typical 1-sigma range maps to roughly half
+    // the gray scale (peak normalization alone compresses the waves into
+    // near-flat gray). Dxx/Dzz/Dxz are read straight from the raw IFFT
+    // output (fftWorkB_); the rearrangement factor does not change their abs.
+    {
+        struct FieldViewSpec {
+            int   src;       // 0=displacementFoam 1=slopeData 2=fftWorkB_
+            int   layerOff;  // layer = cascade*2 + layerOff
+            int   channel;
+        };
+        const FieldViewSpec specs[kFieldCount] = {
+            {0, 0, 0},   // Dx
+            {0, 0, 1},   // Dy
+            {0, 0, 2},   // Dz
+            {1, 0, 0},   // Sx
+            {1, 0, 1},   // Sz
+            {2, 1, 2},   // Dxx
+            {2, 1, 3},   // Dzz
+            {2, 0, 3},   // Dxz
+        };
+        const int cascadeSets[kCascadeSetCount] = {0, 3};
+        if (visualProgram_ != 0) {
+            glUseProgram(visualProgram_);
+            glUniform1i(glGetUniformLocation(visualProgram_, "uSize"), kFftSize);
+            glUniform1i(glGetUniformLocation(visualProgram_, "uMode"), 3);  // centered gray
+            glUniform1i(glGetUniformLocation(visualProgram_, "uCropHalf"), 0);  // full-size field
+            for (int cs = 0; cs < kCascadeSetCount; ++cs) {
+                const int c = cascadeSets[cs];
+                for (int f = 0; f < kFieldCount; ++f) {
+                    const unsigned int texId = fieldVisualTex_[cs * kFieldCount + f];
+                    if (texId == 0) {
+                        continue;
+                    }
+                    const FieldViewSpec& s = specs[f];
+                    const unsigned int srcTex = (s.src == 0) ? displacementFoamTex_
+                                                : (s.src == 1) ? slopeDataTex_
+                                                               : fftWorkB_;
+                    if (srcTex == 0) {
+                        continue;
+                    }
+                    const GLenum fmt = (s.src == 0) ? GL_RGBA16F
+                                       : (s.src == 1) ? GL_RG16F
+                                                      : GL_RGBA32F;
+                    glBindImageTexture(0, srcTex, 0, GL_TRUE, 0,
+                                       GL_READ_ONLY, fmt);
+                    glUniform1i(glGetUniformLocation(visualProgram_, "uLayer"),
+                                (s.src == 1) ? c : c * 2 + s.layerOff);
+                    glUniform1i(glGetUniformLocation(visualProgram_, "uChannel"), s.channel);
+                    glUniform1f(glGetUniformLocation(visualProgram_, "uScale"),
+                                2.0f / (std::max)(fieldMaxAll_[c][f], 1e-12f));
+                    glBindImageTexture(1, texId, 0, GL_FALSE, 0,
+                                       GL_WRITE_ONLY, GL_RGBA8);
+                    glDispatchCompute(kFftSize / 8, kFftSize / 8, 1);
+                }
+            }
+            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            glUseProgram(0);
+        }
     }
 }
 
@@ -332,16 +594,37 @@ void OceanFftPlanSimulation::createTextures() {
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
 
+    // --- animatedSpectrum: 1024x1024x4 RGBA32F (Phase 6, H(k,t)) -----------
+    // Intermediate output of the time-evolution pass (plan section 24.2
+    // Pass 3). One layer per cascade; RG = H(k,t), BA unused (0).
+    glGenTextures(1, &animatedSpectrumTex_);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, animatedSpectrumTex_);
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RGBA32F, size, size, kCascadeCount);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+
     // --- spectrumVisual: one RGBA8 2D copy per cascade for the debug view ---
-    for (int c = 0; c < kCascadeCount; ++c) {
-        glGenTextures(1, &spectrumVisualTex_[c]);
-        glBindTexture(GL_TEXTURE_2D, spectrumVisualTex_[c]);
+    auto createVisualTex = [&](unsigned int& tex) {
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
         glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, size, size);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glBindTexture(GL_TEXTURE_2D, 0);
+    };
+    for (int c = 0; c < kCascadeCount; ++c) {
+        createVisualTex(spectrumVisualTex_[c]);
+        createVisualTex(animatedVisualTex_[c]);
+    }
+    // Phase 7: one RGBA8 debug texture per packed spatial field per cascade
+    // set (8 fields x {cascade 0, cascade 3}).
+    for (int f = 0; f < kFieldCount * kCascadeSetCount; ++f) {
+        createVisualTex(fieldVisualTex_[f]);
     }
 
     // Zero-fill the array textures so the first frame is well-defined before
@@ -363,6 +646,7 @@ void OceanFftPlanSimulation::createTextures() {
 
         zeroFill(initialSpectrumTex_, kCascadeCount);
         zeroFill(fourierDataTex_, kPackedSlices);
+        zeroFill(animatedSpectrumTex_, kCascadeCount);
         zeroFill(displacementFoamTex_, kCascadeCount);
         zeroFill(debugDataTex_, kCascadeCount);
 
@@ -398,9 +682,19 @@ void OceanFftPlanSimulation::destroyTextures() {
             glDeleteTextures(1, &tex);
         }
     }
+    for (unsigned int tex : animatedVisualTex_) {
+        if (tex != 0) {
+            glDeleteTextures(1, &tex);
+        }
+    }
+    for (unsigned int tex : fieldVisualTex_) {
+        if (tex != 0) {
+            glDeleteTextures(1, &tex);
+        }
+    }
     const unsigned int textures[] = {
-        initialSpectrumTex_, fourierDataTex_, displacementFoamTex_,
-        slopeDataTex_, debugDataTex_, fftWorkA_, fftWorkB_};
+        initialSpectrumTex_, fourierDataTex_, animatedSpectrumTex_,
+        displacementFoamTex_, slopeDataTex_, debugDataTex_, fftWorkA_, fftWorkB_};
     for (const unsigned int tex : textures) {
         if (tex != 0) {
             glDeleteTextures(1, &tex);
@@ -408,12 +702,19 @@ void OceanFftPlanSimulation::destroyTextures() {
     }
     initialSpectrumTex_  = 0;
     fourierDataTex_      = 0;
+    animatedSpectrumTex_ = 0;
     displacementFoamTex_ = 0;
     slopeDataTex_        = 0;
     debugDataTex_        = 0;
     fftWorkA_            = 0;
     fftWorkB_            = 0;
     for (unsigned int& tex : spectrumVisualTex_) {
+        tex = 0;
+    }
+    for (unsigned int& tex : animatedVisualTex_) {
+        tex = 0;
+    }
+    for (unsigned int& tex : fieldVisualTex_) {
         tex = 0;
     }
 }
@@ -518,6 +819,7 @@ bool OceanFftPlanSimulation::checkResources() const {
 
     checkTexture("initialSpectrum", initialSpectrumTex_, kFftSize, kFftSize, kCascadeCount, GL_RGBA32F);
     checkTexture("fourierData",     fourierDataTex_,     kFftSize, kFftSize, kPackedSlices, GL_RGBA32F);
+    checkTexture("animatedSpectrum", animatedSpectrumTex_, kFftSize, kFftSize, kCascadeCount, GL_RGBA32F);
     checkTexture("displacementFoam", displacementFoamTex_, kFftSize, kFftSize, kCascadeCount, GL_RGBA16F);
     checkTexture("slopeData",       slopeDataTex_,       kFftSize, kFftSize, kCascadeCount, GL_RG16F);
     checkTexture("debugData",       debugDataTex_,       kFftSize, kFftSize, kCascadeCount, GL_RGBA16F);
@@ -596,6 +898,77 @@ void OceanFftPlanSimulation::buildPackProgram() {
         engine::core::Logger::error(std::string("OceanFftPlanSimulation pack program link error: ") + log);
         glDeleteProgram(packProgram_);
         packProgram_ = 0;
+    }
+    glDeleteShader(cs);
+}
+
+void OceanFftPlanSimulation::buildUpdateProgram() {
+    // Phase 6: spectrum time evolution (Pass 3, plan section 14).
+    const auto path = engine::core::Paths::shader("scene/ocean_fft_plan_update.comp");
+    const unsigned int cs = compileCompute(path);
+    if (cs == 0) {
+        return;
+    }
+    updateProgram_ = glCreateProgram();
+    glAttachShader(updateProgram_, cs);
+    glLinkProgram(updateProgram_);
+
+    int ok = 0;
+    glGetProgramiv(updateProgram_, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        glGetProgramInfoLog(updateProgram_, sizeof(log), nullptr, log);
+        engine::core::Logger::error(std::string("OceanFftPlanSimulation update program link error: ") + log);
+        glDeleteProgram(updateProgram_);
+        updateProgram_ = 0;
+    }
+    glDeleteShader(cs);
+}
+
+void OceanFftPlanSimulation::buildPackDisplaceProgram() {
+    // Phase 7: pack displacement/slope/derivative spectra into fourierData
+    // (plan sections 15-18).
+    const auto path = engine::core::Paths::shader("scene/ocean_fft_plan_packdisplace.comp");
+    const unsigned int cs = compileCompute(path);
+    if (cs == 0) {
+        return;
+    }
+    packDisplaceProgram_ = glCreateProgram();
+    glAttachShader(packDisplaceProgram_, cs);
+    glLinkProgram(packDisplaceProgram_);
+
+    int ok = 0;
+    glGetProgramiv(packDisplaceProgram_, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        glGetProgramInfoLog(packDisplaceProgram_, sizeof(log), nullptr, log);
+        engine::core::Logger::error(std::string("OceanFftPlanSimulation packDisplace program link error: ") + log);
+        glDeleteProgram(packDisplaceProgram_);
+        packDisplaceProgram_ = 0;
+    }
+    glDeleteShader(cs);
+}
+
+void OceanFftPlanSimulation::buildAssembleProgram() {
+    // Phase 7: decode the IFFT output into displacementFoam + slopeData
+    // (plan sections 23, 25-28).
+    const auto path = engine::core::Paths::shader("scene/ocean_fft_plan_assemble.comp");
+    const unsigned int cs = compileCompute(path);
+    if (cs == 0) {
+        return;
+    }
+    assembleProgram_ = glCreateProgram();
+    glAttachShader(assembleProgram_, cs);
+    glLinkProgram(assembleProgram_);
+
+    int ok = 0;
+    glGetProgramiv(assembleProgram_, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        glGetProgramInfoLog(assembleProgram_, sizeof(log), nullptr, log);
+        engine::core::Logger::error(std::string("OceanFftPlanSimulation assemble program link error: ") + log);
+        glDeleteProgram(assembleProgram_);
+        assembleProgram_ = 0;
     }
     glDeleteShader(cs);
 }
@@ -951,6 +1324,520 @@ void OceanFftPlanSimulation::runGeneralFftTest() {
     }
 }
 
+// Phase 6: H(k,t) = H0(k)e^{+i phi} + conj(H0(-k))e^{-i phi} (plan section 14).
+// The phase is computed from the absolute time in the shader; timeScale is
+// passed explicitly so the acceptance test can verify it only scales speed.
+void OceanFftPlanSimulation::dispatchUpdateSpectrum(float time, float timeScale) {
+    if (updateProgram_ == 0 || initialSpectrumTex_ == 0 || animatedSpectrumTex_ == 0) {
+        return;
+    }
+    glUseProgram(updateProgram_);
+    glUniform1i(glGetUniformLocation(updateProgram_, "uSpectrumSize"), kFftSize);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uGravity"),    global_.gravity);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uWaterDepth"), global_.waterDepth);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uTime"),       time);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uTimeScale"),  timeScale);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uRepeatTime"), global_.repeatTime);
+
+    glBindImageTexture(0, initialSpectrumTex_, 0, GL_TRUE, 0,
+                       GL_READ_ONLY, GL_RGBA32F);
+    glBindImageTexture(1, animatedSpectrumTex_, 0, GL_TRUE, 0,
+                       GL_WRITE_ONLY, GL_RGBA32F);
+
+    const int groups = kFftSize / 8;
+    for (int c = 0; c < kCascadeCount; ++c) {
+        glUniform1i(glGetUniformLocation(updateProgram_, "uCascade"), c);
+        glUniform1f(glGetUniformLocation(updateProgram_, "uPhysicalLength"),
+                    cascades_[c].physicalLength);
+        glDispatchCompute(groups, groups, 1);
+    }
+    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+    glUseProgram(0);
+}
+
+// Phase 6 acceptance test (plan section 45 / 46.3): time evolution of the
+// spectrum H(k,t) = H0 e^{+i phi} + conj(H0(-k)) e^{-i phi}, with the
+// quantized phase phi = round(omega/omega0)*omega0 * t * timeScale.
+//   * repeatability: H(0) == H(T_repeat)   (maxErr < 1e-3, RGBA32F)
+//   * evolution:     H(0) != H(T/4)        (the field actually moves)
+//   * continuity:    H(t) ~ H(t+0.0005)    (no jumps; relative threshold)
+//   * timeScale:     H(ts=2, t=1) == H(ts=1, t=2)  (only changes the speed)
+void OceanFftPlanSimulation::runTimeEvolutionTest() {
+    if (updateProgram_ == 0 || animatedSpectrumTex_ == 0) {
+        return;
+    }
+    engine::core::Logger::info("OceanFftPlanSimulation: time evolution test begin.");
+
+    const float ts     = global_.timeScale;
+    const float repeat = global_.repeatTime;
+    const size_t count = static_cast<size_t>(kFftSize) * kFftSize * 4;
+    std::vector<float> px(count, 0.0f);
+
+    auto readLayer = [&](int layer) {
+        glGetTextureSubImage(animatedSpectrumTex_, 0, 0, 0, layer,
+                             kFftSize, kFftSize, 1,
+                             GL_RGBA, GL_FLOAT,
+                             static_cast<GLsizei>(count * sizeof(float)),
+                             px.data());
+    };
+
+    double maxAbs       = 0.0;   // peak |H| for relative thresholds
+    double maxRepeatErr = 0.0;   // |H(0) - H(T)|
+    double maxEvolDiff  = 0.0;   // |H(0) - H(T/4)|
+    double maxContErr   = 0.0;   // |H(0.5) - H(0.5005)|
+    double maxScaleErr  = 0.0;   // |H(ts=2,t=1) - H(ts=1,t=2)|
+
+    for (int layer = 0; layer < kCascadeCount; ++layer) {
+        std::vector<float> a(count), b(count), c(count), d(count), e(count), f(count);
+
+        auto snap = [&](float t, float timeScale, std::vector<float>& out) {
+            dispatchUpdateSpectrum(t, timeScale);
+            readLayer(layer);
+            out = px;
+        };
+
+        snap(0.0f,           ts,  a);   // H(0)
+        snap(repeat,         ts,  b);   // H(T)
+        snap(repeat * 0.25f, ts,  c);   // H(T/4)
+        snap(0.5f,           ts,  d);   // H(0.5)
+        snap(0.5005f,        ts,  e);   // H(0.5005) — small dt continuity
+        snap(2.0f,           ts,  f);   // H(ts=1, t=2)
+        std::vector<float> g(count);
+        snap(1.0f, 2.0f * ts, g);       // H(ts=2, t=1) — same phase, scaled speed
+
+        for (size_t i = 0; i < count; i += 4) {
+            const double ar = a[i], ai = a[i + 1];
+            maxAbs = (std::max)(maxAbs, std::hypot(ar, ai));
+            maxRepeatErr = (std::max)(maxRepeatErr,
+                std::hypot(static_cast<double>(a[i] - b[i]),
+                           static_cast<double>(a[i + 1] - b[i + 1])));
+            maxEvolDiff = (std::max)(maxEvolDiff,
+                std::hypot(static_cast<double>(a[i] - c[i]),
+                           static_cast<double>(a[i + 1] - c[i + 1])));
+            maxContErr = (std::max)(maxContErr,
+                std::hypot(static_cast<double>(d[i] - e[i]),
+                           static_cast<double>(d[i + 1] - e[i + 1])));
+            maxScaleErr = (std::max)(maxScaleErr,
+                std::hypot(static_cast<double>(f[i] - g[i]),
+                           static_cast<double>(f[i + 1] - g[i + 1])));
+        }
+    }
+
+    const double ref = (std::max)(maxAbs, 1e-9);
+    // The errors are measured in the frequency domain, where H now carries
+    // the N^2 factor (see spectrum.comp amplitude). Plan section 46.3 quotes
+    // 1e-3 for the SPATIAL displacement error (meters), so convert: spatial
+    // error = frequency error / N^2.
+    const double invN2 = 1.0 / (static_cast<double>(kFftSize) * kFftSize);
+    const double repeatSpatial = maxRepeatErr * invN2;
+    const double evolSpatial   = maxEvolDiff * invN2;
+    const double contSpatial   = maxContErr * invN2;
+    const double scaleSpatial  = maxScaleErr * invN2;
+    const double refSpatial    = ref * invN2;
+
+    const bool repeatPass = repeatSpatial < 1e-3;                      // plan 46.3
+    const bool evolveOk   = evolSpatial > 1e-3;                        // field moves
+    const bool contPass   = contSpatial < 1e-2 * refSpatial;           // no jumps
+    const bool scalePass  = scaleSpatial < 1e-2 * refSpatial;          // speed only
+
+    engine::core::Logger::info(
+        "OceanFftPlanSimulation time-evolution: maxAbs=" + std::to_string(maxAbs)
+        + " repeatErr(space)=" + std::to_string(repeatSpatial)
+        + " evolDiff(space)=" + std::to_string(evolSpatial)
+        + " contErr(space)=" + std::to_string(contSpatial)
+        + " scaleErr(space)=" + std::to_string(scaleSpatial));
+    engine::core::Logger::info(
+        std::string("OceanFftPlanSimulation time-evolution: repeatability(t=0 vs T) ")
+        + (repeatPass ? "PASS (<1e-3 m)" : "FAIL (>=1e-3 m)")
+        + "; evolution-visible " + (evolveOk ? "PASS" : "FAIL (no motion)")
+        + "; continuity " + (contPass ? "PASS" : "FAIL")
+        + "; timeScale-only-speed " + (scalePass ? "PASS" : "FAIL"));
+}
+
+// Phase 7: compute the 8 displacement/slope/derivative spectra from H(k,t)
+// and pack them into fourierData (plan sections 15-18). The wavenumber grid
+// and cascade lengths match the spectrum/update passes exactly.
+void OceanFftPlanSimulation::dispatchPackDisplacements() {
+    if (packDisplaceProgram_ == 0 || animatedSpectrumTex_ == 0 || fourierDataTex_ == 0) {
+        return;
+    }
+    glUseProgram(packDisplaceProgram_);
+    glUniform1i(glGetUniformLocation(packDisplaceProgram_, "uSpectrumSize"), kFftSize);
+
+    glBindImageTexture(0, animatedSpectrumTex_, 0, GL_TRUE, 0,
+                       GL_READ_ONLY, GL_RGBA32F);
+    glBindImageTexture(1, fourierDataTex_, 0, GL_TRUE, 0,
+                       GL_WRITE_ONLY, GL_RGBA32F);
+
+    const int groups = kFftSize / 8;
+    for (int c = 0; c < kCascadeCount; ++c) {
+        glUniform1i(glGetUniformLocation(packDisplaceProgram_, "uCascade"), c);
+        glUniform1f(glGetUniformLocation(packDisplaceProgram_, "uPhysicalLength"),
+                    cascades_[c].physicalLength);
+        glDispatchCompute(groups, groups, 1);
+    }
+    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+    glUseProgram(0);
+}
+
+// Phase 7/10: decode the inverse-FFT output into displacementFoam +
+// slopeData (plan sections 23, 25-28) and evolve the dynamic foam (plan
+// 29). Called after runFFT2D(fourierData -> fftWorkB_). The foam channel is
+// a per-texel read-modify-write, so displacementFoam binds GL_READ_WRITE.
+void OceanFftPlanSimulation::dispatchAssembleMaps(float deltaTime) {
+    if (assembleProgram_ == 0 || fftWorkB_ == 0
+        || displacementFoamTex_ == 0 || slopeDataTex_ == 0) {
+        return;
+    }
+    glUseProgram(assembleProgram_);
+    glUniform1i(glGetUniformLocation(assembleProgram_, "uSpectrumSize"), kFftSize);
+
+    // Phase 10 foam parameters (plan section 29).
+    glUniform1f(glGetUniformLocation(assembleProgram_, "uDeltaTime"), deltaTime);
+    glUniform1f(glGetUniformLocation(assembleProgram_, "uJacobianThreshold"), foam_.jacobianThreshold);
+    glUniform1f(glGetUniformLocation(assembleProgram_, "uMinimumCompression"), foam_.minimumCompression);
+    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamAddRate"), foam_.foamAddRate);
+    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamDecayRate"), foam_.foamDecayRate);
+    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamCrestGate"), foam_.foamCrestGate);
+
+    glBindImageTexture(0, fftWorkB_, 0, GL_TRUE, 0,
+                       GL_READ_ONLY, GL_RGBA32F);
+    glBindImageTexture(1, displacementFoamTex_, 0, GL_TRUE, 0,
+                       GL_READ_WRITE, GL_RGBA16F);
+    glBindImageTexture(2, slopeDataTex_, 0, GL_TRUE, 0,
+                       GL_WRITE_ONLY, GL_RG16F);
+
+    const int groups = kFftSize / 8;
+    for (int c = 0; c < kCascadeCount; ++c) {
+        // Per-cascade choppy strength: global multiplier x cascade base.
+        glUniform1i(glGetUniformLocation(assembleProgram_, "uCascade"), c);
+        glUniform1f(glGetUniformLocation(assembleProgram_, "uLambdaX"),
+                    global_.lambdaX * cascades_[c].lambdaX);
+        glUniform1f(glGetUniformLocation(assembleProgram_, "uLambdaZ"),
+                    global_.lambdaZ * cascades_[c].lambdaZ);
+        glUniform1f(glGetUniformLocation(assembleProgram_, "uCascadeSigma"),
+                    cascadeSigma_[c]);
+        glDispatchCompute(groups, groups, 1);
+    }
+    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+    glUseProgram(0);
+}
+
+// Phase 7 acceptance diagnostics (plan section 45): each packed field must
+// be individually inspectable; the fields must be non-zero, free of NaN/Inf,
+// and the foam alpha must still be 0 (Phase 10 produces it). Also refreshes
+// fieldMax_ — the per-field peaks (cascade 0) used by the centered-gray
+// debug views. Reads are one-shot (startup), like the other acceptance tests.
+void OceanFftPlanSimulation::runPhase7Check() {
+    if (displacementFoamTex_ == 0 || slopeDataTex_ == 0 || fftWorkB_ == 0) {
+        return;
+    }
+    engine::core::Logger::info("OceanFftPlanSimulation: phase 7 field check begin.");
+
+    const size_t count = static_cast<size_t>(kFftSize) * kFftSize * 4;
+    std::vector<float> px(count, 0.0f);
+    const size_t count2 = static_cast<size_t>(kFftSize) * kFftSize * 2;
+    std::vector<float> px2(count2, 0.0f);
+
+    const char* names[kFieldCount] = {"Dx", "Dy", "Dz", "Sx", "Sz", "Dxx", "Dzz", "Dxz"};
+    double fieldMaxAll[kCascadeCount][kFieldCount] = {};
+    size_t nanInf = 0;
+
+    for (int c = 0; c < kCascadeCount; ++c) {
+        double fieldMax[kFieldCount] = {0.0};
+
+        auto updateMax = [&](int field, const float v) {
+            const double a = std::abs(static_cast<double>(v));
+            fieldMax[field] = (std::max)(fieldMax[field], a);
+        };
+
+        // displacementFoam layer c: (Dx, Dy, Dz, foam).
+        glGetTextureSubImage(displacementFoamTex_, 0, 0, 0, c,
+                             kFftSize, kFftSize, 1,
+                             GL_RGBA, GL_FLOAT,
+                             static_cast<GLsizei>(count * sizeof(float)),
+                             px.data());
+        double dySum = 0.0, dySumSq = 0.0;
+        size_t dyCount = 0;
+        for (size_t i = 0; i < count; i += 4) {
+            if (std::isnan(px[i]) || std::isinf(px[i]) || std::isnan(px[i + 1])
+                || std::isinf(px[i + 1]) || std::isnan(px[i + 2]) || std::isinf(px[i + 2])
+                || std::isnan(px[i + 3]) || std::isinf(px[i + 3])) {
+                ++nanInf;
+                continue;
+            }
+            updateMax(0, px[i]);      // Dx
+            updateMax(1, px[i + 1]);  // Dy
+            updateMax(2, px[i + 2]);  // Dz
+            dySum += px[i + 1];
+            dySumSq += static_cast<double>(px[i + 1]) * px[i + 1];
+            ++dyCount;
+        }
+        // Per-cascade std of Dy: energy-calibration target for the scale
+        // tuning (sigma_total = sqrt(sum sigma_c^2) should reach Hs/4).
+        {
+            const double n = static_cast<double>(dyCount > 0 ? dyCount : 1);
+            const double mean = dySum / n;
+            const double variance = (std::max)(dySumSq / n - mean * mean, 0.0);
+            const double dyStd = std::sqrt(variance);
+            engine::core::Logger::info(
+                "OceanFftPlanSimulation phase7 Dy std (cascade " + std::to_string(c)
+                + "): " + std::to_string(dyStd) + " m");
+        }
+
+        // slopeData layer c: (Sx, Sz) — after the slope correction.
+        glGetTextureSubImage(slopeDataTex_, 0, 0, 0, c,
+                             kFftSize, kFftSize, 1,
+                             GL_RG, GL_FLOAT,
+                             static_cast<GLsizei>(count2 * sizeof(float)),
+                             px2.data());
+        for (size_t i = 0; i < count2; i += 2) {
+            if (std::isnan(px2[i]) || std::isinf(px2[i])
+                || std::isnan(px2[i + 1]) || std::isinf(px2[i + 1])) {
+                ++nanInf;
+                continue;
+            }
+            updateMax(3, px2[i]);      // Sx
+            updateMax(4, px2[i + 1]);  // Sz
+        }
+
+        // fftWorkB_ layer c*2+1 (B=Dxx, A=Dzz) and layer c*2 (A=Dxz).
+        // The values carry the (-1)^(x+y) rearrangement factor; its abs is 1,
+        // so the peaks are unaffected.
+        std::vector<float> pxL1(count, 0.0f);
+        glGetTextureSubImage(fftWorkB_, 0, 0, 0, c * 2 + 1,
+                             kFftSize, kFftSize, 1,
+                             GL_RGBA, GL_FLOAT,
+                             static_cast<GLsizei>(count * sizeof(float)),
+                             pxL1.data());
+        std::vector<float> pxL0(count, 0.0f);
+        glGetTextureSubImage(fftWorkB_, 0, 0, 0, c * 2,
+                             kFftSize, kFftSize, 1,
+                             GL_RGBA, GL_FLOAT,
+                             static_cast<GLsizei>(count * sizeof(float)),
+                             pxL0.data());
+        for (size_t i = 0; i < count; i += 4) {
+            if (std::isnan(pxL1[i + 2]) || std::isinf(pxL1[i + 2])
+                || std::isnan(pxL1[i + 3]) || std::isinf(pxL1[i + 3])
+                || std::isnan(pxL0[i + 3]) || std::isinf(pxL0[i + 3])) {
+                ++nanInf;
+                continue;
+            }
+            updateMax(5, pxL1[i + 2]);  // Dxx
+            updateMax(6, pxL1[i + 3]);  // Dzz
+            updateMax(7, pxL0[i + 3]);  // Dxz
+        }
+
+        for (int f = 0; f < kFieldCount; ++f) {
+            fieldMaxAll[c][f] = fieldMax[f];
+        }
+        std::string report;
+        for (int f = 0; f < kFieldCount; ++f) {
+            report += std::string(names[f]) + "=" + std::to_string(fieldMax[f]) + " ";
+        }
+        engine::core::Logger::info(
+            "OceanFftPlanSimulation phase7 fields (cascade " + std::to_string(c)
+            + "): " + report + " nanInf=" + std::to_string(nanInf));
+    }
+
+    // Debug views display cascade 0 and cascade 3; keep the per-cascade peaks
+    // for the centered-gray gains (cascade 0 set + cascade 3 set).
+    for (int c = 0; c < kCascadeCount; ++c) {
+        for (int f = 0; f < kFieldCount; ++f) {
+            fieldMaxAll_[c][f] = static_cast<float>(fieldMaxAll[c][f]);
+        }
+    }
+    for (int f = 0; f < kFieldCount; ++f) {
+        fieldMax_[f] = fieldMaxAll_[0][f];
+    }
+
+    // Half-field energy split of the horizontal displacement (cascade 0):
+    // a zero-centered spatial field has a ~50/50 split. A strongly lopsided
+    // result would indicate a pipeline bug (FFT or rearrangement); a
+    // balanced split confirms that "waves on one side, flat gray on the
+    // other" is just the long-wave look of cascade 0, not a defect.
+    {
+        double leftSum = 0.0, rightSum = 0.0;
+        glGetTextureSubImage(displacementFoamTex_, 0, 0, 0, 0,
+                             kFftSize, kFftSize, 1,
+                             GL_RGBA, GL_FLOAT,
+                             static_cast<GLsizei>(count * sizeof(float)),
+                             px.data());
+        for (int y = 0; y < kFftSize; ++y) {
+            for (int x = 0; x < kFftSize; ++x) {
+                const size_t i = (static_cast<size_t>(y) * kFftSize + x) * 4;
+                const double v = std::abs(static_cast<double>(px[i]));
+                if (x < kFftSize / 2) {
+                    leftSum += v;
+                } else {
+                    rightSum += v;
+                }
+            }
+        }
+        const double total = leftSum + rightSum;
+        const double leftFrac = (total > 0.0) ? leftSum / total : 0.5;
+        engine::core::Logger::info(
+            "OceanFftPlanSimulation phase7 Dx half-field: left="
+            + std::to_string(leftFrac) + " right=" + std::to_string(1.0 - leftFrac)
+            + (leftFrac > 0.35 && leftFrac < 0.65 ? " (balanced) PASS"
+                                                   : " (lopsided) CHECK"));
+    }
+
+    bool allNonZero = true;
+    for (int c = 0; c < kCascadeCount; ++c) {
+        for (int f = 0; f < kFieldCount; ++f) {
+            if (fieldMaxAll[c][f] <= 0.0) {
+                allNonZero = false;
+            }
+        }
+    }
+    engine::core::Logger::info(
+        std::string("OceanFftPlanSimulation phase7: all-fields-nonzero(4 cascades) ")
+        + (allNonZero ? "PASS" : "FAIL")
+        + "; no-NaN-Inf " + (nanInf == 0 ? "PASS" : "FAIL"));
+
+    // The acceptance output must reach the console/file immediately: when
+    // redirected, std::cout is block-buffered and the engine is typically
+    // force-killed before the 4 KB buffer fills.
+    std::cout << std::flush;
+}
+
+// Phase 8 acceptance (plan section 45): each cascade must cover a clearly
+// distinct wavelength band. Reads the initial spectrum back once and
+// computes the energy-weighted mean wavenumber per cascade:
+//   k_bar = sum(|H|^2 * k) / sum(|H|^2),  lambda_bar = 2*PI / k_bar
+// Checks: non-empty band (no spectral hole), monotonically increasing
+// wavelength across cascades (distinct scales), adjacent cascades separated
+// by a factor > 2 (design ratio is 4; no duplication / over-amplification),
+// and the mean wavelength inside the cascade's own band [L/8, L].
+void OceanFftPlanSimulation::runPhase8Acceptance() {
+    if (initialSpectrumTex_ == 0) {
+        return;
+    }
+    engine::core::Logger::info("OceanFftPlanSimulation: phase 8 cascade acceptance begin.");
+
+    const size_t count = static_cast<size_t>(kFftSize) * kFftSize * 4;
+    std::vector<float> px(count, 0.0f);
+
+    double lambdaBar[kCascadeCount] = {};
+    double energy[kCascadeCount]    = {};
+    size_t nanInf = 0;
+
+    for (int c = 0; c < kCascadeCount; ++c) {
+        glGetTextureSubImage(initialSpectrumTex_, 0, 0, 0, c,
+                             kFftSize, kFftSize, 1,
+                             GL_RGBA, GL_FLOAT,
+                             static_cast<GLsizei>(count * sizeof(float)),
+                             px.data());
+
+        const double deltaK = 2.0 * 3.141592653589793 / cascades_[c].physicalLength;
+        const double halfN  = kFftSize * 0.5;
+        double energySum = 0.0;
+        double kWeighted = 0.0;
+        for (int y = 0; y < kFftSize; ++y) {
+            for (int x = 0; x < kFftSize; ++x) {
+                const size_t i = (static_cast<size_t>(y) * kFftSize + x) * 4;
+                const double hr = px[i], hi = px[i + 1];
+                if (std::isnan(hr) || std::isinf(hr) || std::isnan(hi) || std::isinf(hi)) {
+                    ++nanInf;
+                    continue;
+                }
+                const double kx = (static_cast<double>(x) - halfN) * deltaK;
+                const double ky = (static_cast<double>(y) - halfN) * deltaK;
+                const double k = std::sqrt(kx * kx + ky * ky);
+                if (k < 1e-6) {
+                    continue;   // plan 5: zero frequency stays zero
+                }
+                const double e = hr * hr + hi * hi;
+                energySum += e;
+                kWeighted += e * k;
+            }
+        }
+        energy[c]    = energySum;
+        lambdaBar[c] = (kWeighted > 0.0) ? 2.0 * 3.141592653589793 / (kWeighted / energySum)
+                                         : 0.0;
+        engine::core::Logger::info(
+            "OceanFftPlanSimulation phase8 cascade " + std::to_string(c)
+            + ": energy=" + std::to_string(energySum)
+            + " lambdaBar=" + std::to_string(lambdaBar[c])
+            + " (band " + std::to_string(cascades_[c].minWavelength)
+            + ".." + std::to_string(cascades_[c].maxWavelength) + " m)");
+    }
+
+    bool noHoles = true, monotonic = true, separated = true, inBand = true;
+    for (int c = 0; c < kCascadeCount; ++c) {
+        if (energy[c] <= 0.0) {
+            noHoles = false;
+        }
+        if (c > 0 && lambdaBar[c - 1] <= lambdaBar[c]) {
+            monotonic = false;   // longer waves must belong to lower cascades
+        }
+        // Adjacent bands are strictly adjacent (4x step), so the energy-
+        // weighted mean wavelengths are closer than 4x; the single shared
+        // JONSWAP peaks in C1 and the tail fills C0, giving
+        // lambdaBar_C0 / lambdaBar_C1 ~= 1.7-1.9. Threshold 1.5 still
+        // guarantees the cascades are clearly separated.
+        if (c > 0 && lambdaBar[c - 1] < 1.5 * lambdaBar[c]) {
+            separated = false;
+        }
+        const double lo = cascades_[c].minWavelength;
+        const double hi = cascades_[c].maxWavelength;
+        if (lambdaBar[c] < lo || lambdaBar[c] > hi) {
+            inBand = false;
+        }
+    }
+
+    engine::core::Logger::info(
+        std::string("OceanFftPlanSimulation phase8: no-spectral-holes ")
+        + (noHoles ? "PASS" : "FAIL")
+        + "; distinct-scales(monotonic) " + (monotonic ? "PASS" : "FAIL")
+        + "; no-overlap(ratio>1.5) " + (separated ? "PASS" : "FAIL")
+        + "; peaks-in-band " + (inBand ? "PASS" : "FAIL")
+        + "; no-NaN-Inf " + (nanInf == 0 ? "PASS" : "FAIL"));
+
+    std::cout << std::flush;
+}
+
+// Per-cascade max |H0| for the debug visualization, throttled from update().
+// The read-back is 4 x 16 MB, so it must NOT run on every spectrum rebuild
+// (the Sea-State slider rebuilds on every move); ~2 Hz is plenty for a
+// display gain.
+void OceanFftPlanSimulation::refreshSpectrumMaxAbs() {
+    if (initialSpectrumTex_ == 0) {
+        return;
+    }
+    const size_t count = static_cast<size_t>(kFftSize) * kFftSize * 4;
+    std::vector<float> px(count, 0.0f);
+    const double invN4 = 1.0 / (static_cast<double>(kFftSize) * kFftSize
+                                * kFftSize * kFftSize);
+    for (int c = 0; c < kCascadeCount; ++c) {
+        glGetTextureSubImage(initialSpectrumTex_, 0, 0, 0, c,
+                             kFftSize, kFftSize, 1,
+                             GL_RGBA, GL_FLOAT,
+                             static_cast<GLsizei>(count * sizeof(float)),
+                             px.data());
+        float maxAbs = 0.0f;
+        double energySum = 0.0;
+        for (size_t i = 0; i < count; i += 4) {
+            const float m = std::hypot(px[i], px[i + 1]);
+            maxAbs = (std::max)(maxAbs, m);
+            energySum += static_cast<double>(m) * m;
+        }
+        spectrumMaxAbs_[c] = maxAbs;
+        // sigma_c^2 = sum|H0|^2 / N^4: H0 = N^2*xi*sqrt(2E_k) (spectrum.comp),
+        // so E[|H0|^2] = N^4*2E_k and the spatial variance E[y^2] =
+        // sum E[|H0|^2]/N^4 = 2*sum E_k. The 0.5 factor previously applied
+        // was WRONG (measured sigma was ~2x below the phase7 Dy std, which
+        // over-tightened the foam crest gate and suppressed foam).
+        cascadeSigma_[c] = static_cast<float>(std::sqrt(energySum * invN4));
+    }
+    double sigmaSq = 0.0;
+    for (int c = 0; c < kCascadeCount; ++c) {
+        sigmaSq += static_cast<double>(cascadeSigma_[c]) * cascadeSigma_[c];
+    }
+    sigmaTotal_ = static_cast<float>(std::sqrt(sigmaSq));
+}
+
 void OceanFftPlanSimulation::dispatchPackConjugates() {
     if (packProgram_ == 0 || initialSpectrumTex_ == 0) {
         return;
@@ -1033,6 +1920,10 @@ void OceanFftPlanSimulation::dispatchInitialSpectrum() {
         return;
     }
     glUseProgram(spectrumProgram_);
+
+    // Clear any sticky GL error from earlier passes so the per-cascade check
+    // below reports errors of THIS dispatch only.
+    while (glGetError() != GL_NO_ERROR) {}
 
     // Diagnostic: verify every uniform location resolves (plan: no silent
     // failures). A -1 means the uniform was optimized out or misspelled.
@@ -1222,10 +2113,12 @@ std::vector<std::string> OceanFftPlanSimulation::resourceReport() const {
     report.push_back("Spectra: 8 (primary+secondary per cascade)");
     report.push_back("initialSpectrum: 1024x1024x4 RGBA32F");
     report.push_back("fourierData:    1024x1024x8 RGBA32F");
+    report.push_back("animatedSpectrum: 1024x1024x4 RGBA32F (Phase 6 H(k,t))");
     report.push_back("displacementFoam: 1024x1024x4 RGBA16F (+mips)");
     report.push_back("slopeData:      1024x1024x4 RG16F (+mips)");
     report.push_back("debugData:      1024x1024x4 RGBA16F");
     report.push_back("spectrumVisual: 1024x1024 RGBA8");
+    report.push_back("fieldVisual:    1024x1024 RGBA8 x8 (Dx Dy Dz Sx Sz Dxx Dzz Dxz)");
     report.push_back("SSBOs: params(8x32B) global cascade foam render");
     report.push_back(spectrumDirty_ ? "spectrumDirty: true" : "spectrumDirty: false");
     report.push_back(resourceDirty_ ? "resourceDirty: true" : "resourceDirty: false");

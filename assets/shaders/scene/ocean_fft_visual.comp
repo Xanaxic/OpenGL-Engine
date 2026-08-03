@@ -10,6 +10,14 @@
 //   2 = sqrt magnitude  v = sqrt(|H| * scale)   (better for small h0 ~1e-3)
 //   3 = R channel centered gray (neg -> dark, 0 -> 0.5, pos -> bright)
 //   4 = pseudo-color jet map of sqrt(|H|*scale) (blue=low .. red=high)
+//
+// uCropHalf: center zoom for the display. Each cascade's wavenumber band
+// (lambda in [L/8, L]) is a thin ring of radius 1..8 texels around the
+// origin of the 1024^2 texture — on a full-texture view it looks like a
+// single dot surrounded by zeros. With uCropHalf > 0 the central
+// 2*uCropHalf texel square is bilinearly stretched across the whole output
+// so the energy ring is actually visible. The zoomed region never reaches
+// the texture border, so the bilinear fetches cannot go out of bounds.
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -20,6 +28,8 @@ uniform int  uSize;
 uniform int  uLayer;
 uniform int  uMode;      // see above
 uniform float uScale;    // visualization gain
+uniform int  uCropHalf;  // >0: zoom the central 2*uCropHalf texels to full size
+uniform int  uChannel;   // channel selector for mode 3 (0=R 1=G 2=B 3=A)
 
 // Jet colormap: blue -> cyan -> green -> yellow -> red.
 vec3 jet(float v) {
@@ -30,13 +40,35 @@ vec3 jet(float v) {
     return vec3(r, g, b);
 }
 
+// Bilinear sample of one spectrum layer (imageLoad has no filtering).
+// lo is clamped so the +1 taps stay inside the texture even in full-size
+// mode; the zoom region never reaches the border, so f stays in [0,1).
+vec4 sampleSpectrum(vec2 uv) {
+    const ivec2 lo = clamp(ivec2(floor(uv)), ivec2(0), ivec2(uSize - 2));
+    const vec2 f = uv - vec2(lo);
+    const vec4 v00 = imageLoad(uSpectrum, ivec3(lo.x,     lo.y,     uLayer));
+    const vec4 v10 = imageLoad(uSpectrum, ivec3(lo.x + 1, lo.y,     uLayer));
+    const vec4 v01 = imageLoad(uSpectrum, ivec3(lo.x,     lo.y + 1, uLayer));
+    const vec4 v11 = imageLoad(uSpectrum, ivec3(lo.x + 1, lo.y + 1, uLayer));
+    return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+}
+
 void main() {
     const ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
     if (coord.x >= uSize || coord.y >= uSize) {
         return;
     }
 
-    const vec4 value = imageLoad(uSpectrum, ivec3(coord, uLayer));
+    vec2 fetchUV = vec2(coord);
+    if (uCropHalf > 0) {
+        // Map the output texel into the source center square:
+        // [center - uCropHalf, center + uCropHalf) -> [0, uSize).
+        const float center = 0.5 * float(uSize);
+        fetchUV = (vec2(coord) + 0.5) / float(uSize)
+                * float(2 * uCropHalf) + (center - float(uCropHalf));
+    }
+
+    const vec4 value = sampleSpectrum(fetchUV);
 
     vec3 color;
     if (uMode == 0) {
@@ -49,8 +81,11 @@ void main() {
         const float mag = sqrt(max(length(value.rg) * uScale, 0.0));
         color = vec3(mag);
     } else if (uMode == 3) {
-        // Centered gray for signed fields (plan section 44).
-        const float v = clamp(value.r * uScale * 0.5 + 0.5, 0.0, 1.0);
+        // Centered gray for signed fields (plan section 44). The channel is
+        // selected by uChannel so any of the 8 packed fields (Dx/Dz/Dy/Dxz/
+        // Sx/Sz/Dxx/Dzz) can be inspected individually (phase 7 acceptance:
+        // "每个字段可单独显示").
+        const float v = clamp(value[uChannel] * uScale * 0.5 + 0.5, 0.0, 1.0);
         color = vec3(v);
     } else if (uMode == 4) {
         // Pseudo-color jet map of sqrt-compressed magnitude.

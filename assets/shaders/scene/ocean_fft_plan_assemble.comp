@@ -1,0 +1,136 @@
+#version 430 core
+
+// ---------------------------------------------------------------------------
+// Phase 7 - AssembleMaps (plan sections 23, 25-28).
+//
+// Decodes the inverse-FFT output (8 packed spatial fields, fourierData
+// layout, plan section 18) into the final simulation textures:
+//
+//   displacementFoam[c]: R = Dx'   G = Dy    B = Dz'   A = foam (0 until Ph. 10)
+//   slopeData[c]:        R = Sx'   G = Sz'
+//
+// Steps:
+//   1. decode: fft layer c*2 = (Dx, Dz, Dy, Dxz), layer c*2+1 = (Sx, Sz, Dxx, Dzz)
+//   2. center-spectrum rearrangement (-1)^(x+y) — exactly once (plan 23)
+//   3. choppy horizontal displacement  Dx' = lambdaX*Dx, Dz' = lambdaZ*Dz (plan 26)
+//   4. slope correction (plan 28, SIGNED chain rule):
+//        Sx' = Sx/(1 + lambdaX*Dxx), Sz' = Sz/(1 + lambdaZ*Dzz)
+//      At crests J = 1 + lambda*Dxx < 1, so the slope is AMPLIFIED (sharp
+//      crests). The old |1+lambda*Dxx| made crests the flattest points of
+//      the surface (plastic look). The 0.1 floor guards the fold region
+//      (lambda*Dxx < -1 would flip the denominator); full fold handling
+//      (J < 0) is deferred to Phase 10 along with Jacobian foam.
+//
+// Foam alpha stays 0: the dynamic foam field is produced by Phase 10
+// (Jacobian-based, plan section 29). No fake foam is introduced (plan 48).
+// ---------------------------------------------------------------------------
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba32f, binding = 0) uniform readonly  image2DArray uFftResult;
+// Phase 10: displacementFoam is READ_WRITE — the foam channel is a
+// per-texel read-modify-write (previous frame's foam -> decay -> add).
+// Same-invocation same-texel read/write has no cross-thread dependency.
+layout(rgba16f, binding = 1) uniform image2DArray uDisplacementFoam;
+layout(rg16f,   binding = 2) uniform writeonly image2DArray uSlopeData;
+
+uniform int   uSpectrumSize;
+uniform int   uCascade;
+uniform float uLambdaX;
+uniform float uLambdaZ;
+
+// Phase 10 foam parameters (plan section 29) + frame time for the
+// frame-rate-independent decay.
+uniform float uDeltaTime;
+uniform float uJacobianThreshold;
+uniform float uMinimumCompression;
+uniform float uFoamAddRate;
+uniform float uFoamDecayRate;
+// Phase 10 crest gate: foam is only allowed in the upper part of the wave
+// (Dy > ~gate*sigma), so whitecaps sit on the crests, not all over the
+// compressed bands. sigma is the cascade RMS height (CPU, throttled).
+uniform float uCascadeSigma;
+uniform float uFoamCrestGate;   // ~0.5
+
+// Simple integer hash (no texture; plan 48 boundary: this only MODULATES
+// the existing Jacobian foam threshold, it does not generate foam).
+float hash21(ivec2 p) {
+    uint n = uint(p.x) * 374761393u + uint(p.y) * 668265263u;
+    n = (n ^ (n >> 13)) * 1274126177u;
+    return float((n ^ (n >> 16)) & 0xFFFFu) / 65535.0;
+}
+
+void main() {
+    const ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    if (texel.x >= uSpectrumSize || texel.y >= uSpectrumSize) {
+        return;
+    }
+
+    const vec4 fft0 = imageLoad(uFftResult, ivec3(texel, uCascade * 2 + 0));
+    const vec4 fft1 = imageLoad(uFftResult, ivec3(texel, uCascade * 2 + 1));
+
+    // Decode (plan section 25).
+    float Dx  = fft0.r, Dz = fft0.g, Dy = fft0.b, Dxz = fft0.a;
+    float Sx  = fft1.r, Sz = fft1.g, Dxx = fft1.b, Dzz = fft1.a;
+
+    // Center-spectrum rearrangement, exactly once (plan section 23).
+    const float sign = (((texel.x + texel.y) & 1) == 0) ? 1.0 : -1.0;
+    Dx *= sign; Dz *= sign; Dy *= sign; Dxz *= sign;
+    Sx *= sign; Sz *= sign; Dxx *= sign; Dzz *= sign;
+
+    // Choppy horizontal displacement (plan section 26).
+    const float dx = uLambdaX * Dx;
+    const float dz = uLambdaZ * Dz;
+
+    // Slope correction, SIGNED chain rule (plan section 28): crests
+    // (J = 1 + lambda*Dxx < 1) get their slope AMPLIFIED; the 0.1 floor
+    // guards fold regions (lambda*Dxx < -1) against a sign-flipping
+    // denominator. The 4.0 cap (~76 deg) keeps fold regions from producing
+    // near-horizontal normals and mirror sparkle.
+    const float jx = max(1.0 + uLambdaX * Dxx, 0.1);
+    const float jz = max(1.0 + uLambdaZ * Dzz, 0.1);
+    const float sx = clamp(Sx / jx, -4.0, 4.0);
+    const float sz = clamp(Sz / jz, -4.0, 4.0);
+
+    // Phase 10: dynamic foam (plan sections 27, 29). Full Jacobian of the
+    // horizontal map x' = x + lambda*D(x):
+    //   J = (1+lambdaX*Dxx)(1+lambdaZ*Dzz) - lambdaX*lambdaZ*Dxz^2
+    // J < 1 = local compression (crest folding); foam is generated only from
+    // compression, never from height (plan 29). With the Phase-batch-1 sign
+    // fix, J < 1 at crests, so the foam lands on the crests. The previous
+    // frame's foam is read from the same texel (read-modify-write, no
+    // cross-thread hazard) and decays frame-rate-independently:
+    //   F' = F*exp(-decay*dt) + addRate*max(0, C - Cmin)
+    const float J = (1.0 + uLambdaX * Dxx) * (1.0 + uLambdaZ * Dzz)
+                  - uLambdaX * uLambdaZ * Dxz * Dxz;
+    // Threshold with a per-texel hash jitter: foam edges become ragged and
+    // the regular short-wave tiling pattern breaks up.
+    const float thr = uJacobianThreshold * (1.0 + 0.15 * (hash21(texel) - 0.5));
+    // NORMALIZED compression (self-audit P1-3): C = (thr-J)/thr in [0,1] so
+    // mild compression yields weak foam and folds yield strong foam; the old
+    // raw (thr-J) saturated instantly to 1.0 and only C3's deep folds ever
+    // triggered (C2's J_min ~0.78 never reached the 0.5 threshold).
+    const float compression = clamp((thr - J) / max(thr, 1e-4), 0.0, 1.0);
+    const float foamOld = imageLoad(uDisplacementFoam, ivec3(texel, uCascade)).a;
+    // Crest height gate: only the upper part of the wave foams, so
+    // whitecaps sit on the crests instead of covering the whole compressed
+    // band ("哪里都是泡沫"). smoothstep from 0 to gate*sigma.
+    const float crestMask = smoothstep(0.0, uFoamCrestGate * max(uCascadeSigma, 1e-4), Dy);
+    // FRAME-RATE-INDEPENDENT accumulation (self-audit P0-1): the growth term
+    // must scale with dt — without it the steady state was ~addRate*C/
+    // (decay*dt) ∝ 1/dt (foam doubled from 30 to 60 fps) and any C >= 0.008
+    // saturated to 1.0, turning the field into a binary mask.
+    // Frame-rate-independent accumulation: growth scales with dt, decay is
+    // exponential. Steady state F* = addRate*C/decay = 2.0*C with the
+    // current parameters, so compression 0.1-0.5 maps to visible foam.
+    const float foam = clamp(foamOld * exp(-uFoamDecayRate * max(uDeltaTime, 0.0))
+                             + uFoamAddRate * max(uDeltaTime, 0.0)
+                               * max(compression - uMinimumCompression, 0.0) * crestMask,
+                             0.0, 1.0);
+
+    imageStore(uDisplacementFoam, ivec3(texel, uCascade), vec4(dx, Dy, dz, foam));
+    // AMD GLSL compiler (C1115) rejects a vec2 store on an rg16f
+    // image2DArray; it resolves the type to the 2x16 variant and only
+    // accepts the vec4 overload (extra channels are truncated by the format).
+    imageStore(uSlopeData, ivec3(texel, uCascade), vec4(sx, sz, 0.0, 0.0));
+}
