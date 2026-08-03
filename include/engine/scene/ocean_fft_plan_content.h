@@ -7,18 +7,36 @@
 
 namespace engine::scene {
 
-// Scene content for the new FFT ocean scenario (docs/fft-ocean_plan.md).
+// Per-instance data for one quadtree tile (32 bytes, uploaded every frame to
+// a GL_DYNAMIC_DRAW instance buffer). The edge masks mark which tile edges
+// face a COARSER neighbour — note level DECREASES with fineness, so a
+// coarser neighbour has a higher level (1.0 = this FINER tile's edge morphs
+// onto the coarser grid); only those edges get CDLOD morphing, so same-level
+// shared edges stay seamless (both sides sample finely).
+struct OceanTileInstance {
+    float originX, originZ;  // tile lower-left corner, world space
+    float size;              // 8..8192 (m)
+    float level;             // 0..10 (LOD, debug coloring)
+    float edgeMaskX0, edgeMaskX1;  // -X / +X edges face coarser neighbour
+    float edgeMaskZ0, edgeMaskZ1;  // -Z / +Z edges face coarser neighbour
+};
+
+// Scene content for the FFT ocean scenario (docs/fft-ocean_plan.md).
 //
-// Phase 11a: the mesh becomes a camera-following quad grid drawn as
-// GL_PATCHES with a distance-based tessellation (plan sections 32-33). The
-// TES applies a debug travelling sine wave so the viewport shows moving
-// waves immediately; Phase 11b swaps the data source to the FFT
-// displacement map once phases 6-10 fill the textures.
+// Quadtree LOD mesh: the ocean is a fixed world-space surface covering
+// ±8km, split into a camera-centered quadtree of tiles. Near tiles are
+// small (dense mesh), far tiles are large (sparse mesh); LOD is chosen by
+// distance (CDLOD-style), and vertex morphing snaps tile edges to the
+// coarser grid so neighbouring LODs join seamlessly. Displacement is
+// sampled in the vertex shader from the FFT displacement map, normals and
+// foam are evaluated per pixel in the fragment shader.
 class OceanFftPlanContent : public ISceneContent {
 public:
-    static constexpr int   kGridN    = 256;   // cells per side
-    static constexpr float kSize     = 512.0f; // world units (patch extent)
-    static constexpr float kSnapSize = kSize / static_cast<float>(kGridN); // 2.0
+    static constexpr float kMinTileSize   = 8.0f;      // smallest tile edge (m)
+    static constexpr float kRootSize      = 16384.0f;  // root tile edge (m)
+    static constexpr float kRootOrigin    = -8192.0f;  // world covers [-8192, 8192]
+    static constexpr int   kMaxLevel      = 11;        // sizes 8*2^0 .. 8*2^10
+    static constexpr float kOceanFarPlane = 8192.0f;   // matches the camera far plane
 
     void initialize(engine::asset::AssetManager& assetManager) override;
     void shutdown() override;
@@ -93,13 +111,37 @@ public:
     glm::vec3 foamColor       = glm::vec3(0.65f, 0.68f, 0.65f);
     float foamRoughnessAdd    = 0.4f;
     // Shading debug view (plan section 44): 0=final 1=normal 2=fresnel
-    // 3=specular 4=scatter 5=env reflection 6=foam
+    // 3=specular 4=scatter 5=env reflection 6=foam 7=LOD level 8=micro normal
     int debugShadingMode = 0;
 
-    // --- Phase 11a tessellation / debug-wave knobs ---
-    float tessLevel     = 4.0f;    // base tessellation far away (plan 33)
-    float maxTessLevel  = 16.0f;   // tessellation near the camera (<= 64)
-    float tessDistance  = 120.0f;  // distance over which level falls off
+    // --- R6: micro-scale fBm detail normals ---
+    // Breaks up the clean long-wave crest lines (top-down stripe look) with
+    // an animated fine-detail normal layer that fades out with distance.
+    int   microDetailEnabled = 1;
+    int   microOctaves       = 4;
+    float microFrequency     = 0.5f;   // base freq -> base wavelength ~2m
+    float microAmplitude     = 0.3f;
+    float microSpeed         = 0.8f;
+    float microStrength      = 1.0f;
+    float microFadeStart     = 30.0f;
+    float microFadeEnd       = 300.0f;
+
+    // --- R8: foam distance fade (top-down stripe suppression) ---
+    float foamFadeStart = 1000.0f;
+    float foamFadeEnd   = 3000.0f;
+
+    // --- Quadtree LOD knobs ---
+    float lodDistanceFactor = 8.0f;   // k: tile subdivides while dist(center) < size*k
+    int   lodGridCells      = 16;     // cells per tile edge: 16 (17x17 verts) or 32 (33x33)
+    bool  lodMorphEnabled   = true;   // CDLOD vertex morph (seamless LOD transitions)
+    float lodMorphRange     = 0.5f;   // morph band width, in tile-edge multiples
+    // R7: altitude-aware distance metric. alpha in [0,1]: 0 = horizontal
+    // distance (legacy), 1 = true eye distance distEff^2 = d^2 + (alpha*h)^2.
+    // A high camera then stops over-subdividing the ground directly below it
+    // and the texture mip selection stops over-sampling there (flicker).
+    float lodAltitudeBlend = 1.0f;
+
+    // --- Debug-wave knobs ---
     int   debugWaves    = 0;       // 0 = FFT displacement (8a), 1 = debug sine
     float debugAmp      = 1.2f;    // debug sine amplitude (world units)
     float debugFreq     = 0.35f;   // debug sine frequency (rad/unit)
@@ -114,14 +156,24 @@ public:
     bool cascadeEnabled[4] = {true, true, true, true};
 
 private:
-    void buildMesh();
+    void buildTileGrids();
     void buildProgram();
+    void buildTileList(const glm::vec3& cameraPos);
+    void visit(float ox, float oz, float size, int level, float cx, float cz,
+               float altitudeSq);
+    // Level of the tile containing (x, z) under the same subdivision
+    // predicate as visit() — used to mark edges facing a coarser neighbour.
+    int tileLevelAt(float x, float z, float cx, float cz, float altitudeSq) const;
 
-    unsigned int vao_ = 0;
-    unsigned int vbo_ = 0;
-    unsigned int ebo_ = 0;
+    // Two static tile meshes (17x17 / 33x33 vertices), each own VAO/VBO/EBO.
+    unsigned int vao17_ = 0, vbo17_ = 0, ebo17_ = 0; int indexCount17_ = 0;
+    unsigned int vao33_ = 0, vbo33_ = 0, ebo33_ = 0; int indexCount33_ = 0;
+    // Per-frame dynamic instance buffer (OceanTileInstance array).
+    unsigned int instanceVbo_ = 0;
     unsigned int program_ = 0;
-    int indexCount_ = 0;
+
+    std::vector<OceanTileInstance> tiles_;
+    int tileCount_ = 0;
 
     unsigned int environmentCubemap_ = 0;
     // Phase 8a/8c: FFT simulation textures injected per frame (see setter).
@@ -162,7 +214,6 @@ private:
     glm::vec3 sunDirection_{0.0f, 1.0f, 0.0f};
     glm::vec3 sunColor_{1.0f};
     glm::vec3 ambientColor_{0.08f, 0.09f, 0.12f};
-    glm::vec3 oceanOrigin_{0.0f};
     float time_ = 0.0f;
 
     bool initialized_ = false;

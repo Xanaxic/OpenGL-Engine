@@ -77,7 +77,9 @@ void OceanFftPlanScenario::onRender(engine::renderer::RenderContext& context) {
     context.setSceneContent(&oceanContent_);
 
     const float aspect     = static_cast<float>(width_) / static_cast<float>(height_);
-    const glm::mat4 proj   = glm::perspective(glm::radians(camera->Zoom), aspect, 0.1f, 2000.0f);
+    // Far plane matches the quadtree ocean extent (kOceanFarPlane, ±8km);
+    // the far edge is fully fogged so the clip is invisible.
+    const glm::mat4 proj   = glm::perspective(glm::radians(camera->Zoom), aspect, 0.1f, 8192.0f);
     const glm::mat4 view   = camera->GetViewMatrix();
 
     oceanContent_.setFrameData(
@@ -239,6 +241,9 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
     // (plan section 24.1: wind/fetch/scale require a rebuild). s=7 is a
     // 9-bft storm (Hs ~ 9 m) with heavy whitecaps.
     builder.addSliderFloat("sea_state", "Sea State 0-10", oceanFft_.seaState(), 0.0f, 10.0f);
+    // R5: secondary crossing wave-system energy ratio (0 disables it).
+    builder.addSliderFloat("secondary_ratio", "Secondary Wave Ratio",
+                           oceanFft_.secondaryRatio(), 0.0f, 1.0f);
     // Wave Scale (stylized amplitude, research option C): linear height
     // multiplier on the spectrum amplitude, Sea-of-Thieves style. Storm +
     // Wave Scale 1.5-2.0 reaches the dramatic 13-18 m seas.
@@ -292,7 +297,31 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
     builder.addSliderFloat("foam_strength",    "Foam Strength",    oceanContent_.foamStrength,        0.0f, 2.0f);
     builder.addChoice(
         "shading_debug_mode", "Shading Debug", oceanContent_.debugShadingMode,
-        {"Final", "Normal", "Fresnel", "Specular", "Scatter", "Env Reflection", "Foam"});
+        {"Final", "Normal", "Fresnel", "Specular", "Scatter", "Env Reflection", "Foam", "LOD Level", "Micro Normal"});
+
+    // --- R6: micro-scale fBm detail normals ---
+    builder.addToggle("micro_detail", "Micro Detail (fBm normals)", oceanContent_.microDetailEnabled == 1);
+    builder.addSliderFloat("micro_octaves",    "Micro Octaves",    static_cast<float>(oceanContent_.microOctaves), 1.0f, 8.0f);
+    builder.addSliderFloat("micro_freq",       "Micro Frequency",  oceanContent_.microFrequency, 0.1f, 4.0f);
+    builder.addSliderFloat("micro_amp",        "Micro Amplitude",  oceanContent_.microAmplitude, 0.0f, 1.0f);
+    builder.addSliderFloat("micro_speed",      "Micro Speed",      oceanContent_.microSpeed,     0.0f, 4.0f);
+    builder.addSliderFloat("micro_strength",   "Micro Strength",   oceanContent_.microStrength,  0.0f, 4.0f);
+    builder.addSliderFloat("micro_fade_start", "Micro Fade Start", oceanContent_.microFadeStart, 0.0f, 500.0f);
+    builder.addSliderFloat("micro_fade_end",   "Micro Fade End",   oceanContent_.microFadeEnd,   50.0f, 2000.0f);
+
+    // --- R8: foam distance fade ---
+    builder.addSliderFloat("foam_fade_start", "Foam Fade Start", oceanContent_.foamFadeStart, 0.0f, 5000.0f);
+    builder.addSliderFloat("foam_fade_end",   "Foam Fade End",   oceanContent_.foamFadeEnd,   500.0f, 10000.0f);
+
+    // --- Quadtree LOD controls ---
+    builder.addSliderFloat("lod_distance_factor", "LOD Distance Factor",
+                           oceanContent_.lodDistanceFactor, 2.0f, 32.0f);
+    builder.addToggle("lod_morph", "LOD Morph (seams)", oceanContent_.lodMorphEnabled);
+    builder.addChoice("lod_grid", "Tile Grid", oceanContent_.lodGridCells == 32 ? 1 : 0,
+                      {"17x17 vertices", "33x33 vertices"});
+    // R7: altitude-aware distance metric (0 = horizontal distance, legacy).
+    builder.addSliderFloat("lod_altitude_blend", "Altitude Blend",
+                           oceanContent_.lodAltitudeBlend, 0.0f, 1.0f);
 }
 
 void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& change) {
@@ -300,6 +329,8 @@ void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& chang
         environmentState_.animateTime = change.boolValue;
     } else if (change.id == "sea_state") {
         oceanFft_.setSeaState(change.floatValue);
+    } else if (change.id == "secondary_ratio") {
+        oceanFft_.setSecondaryRatio(change.floatValue);
     } else if (change.id == "wave_scale") {
         // Amplitude multiplier is baked into the spectrum (spectrum.comp
         // reads uGlobalAmplitude at rebuild time), so it needs a rebuild.
@@ -361,6 +392,34 @@ void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& chang
         oceanContent_.foamStrength = change.floatValue;
     } else if (change.id == "shading_debug_mode") {
         oceanContent_.debugShadingMode = change.intValue;
+    } else if (change.id == "lod_distance_factor") {
+        oceanContent_.lodDistanceFactor = change.floatValue;
+    } else if (change.id == "lod_morph") {
+        oceanContent_.lodMorphEnabled = change.boolValue;
+    } else if (change.id == "lod_grid") {
+        oceanContent_.lodGridCells = (change.intValue == 1) ? 32 : 16;
+    } else if (change.id == "lod_altitude_blend") {
+        oceanContent_.lodAltitudeBlend = change.floatValue;
+    } else if (change.id == "micro_detail") {
+        oceanContent_.microDetailEnabled = change.boolValue ? 1 : 0;
+    } else if (change.id == "micro_octaves") {
+        oceanContent_.microOctaves = static_cast<int>(change.floatValue);
+    } else if (change.id == "micro_freq") {
+        oceanContent_.microFrequency = change.floatValue;
+    } else if (change.id == "micro_amp") {
+        oceanContent_.microAmplitude = change.floatValue;
+    } else if (change.id == "micro_speed") {
+        oceanContent_.microSpeed = change.floatValue;
+    } else if (change.id == "micro_strength") {
+        oceanContent_.microStrength = change.floatValue;
+    } else if (change.id == "micro_fade_start") {
+        oceanContent_.microFadeStart = change.floatValue;
+    } else if (change.id == "micro_fade_end") {
+        oceanContent_.microFadeEnd = change.floatValue;
+    } else if (change.id == "foam_fade_start") {
+        oceanContent_.foamFadeStart = change.floatValue;
+    } else if (change.id == "foam_fade_end") {
+        oceanContent_.foamFadeEnd = change.floatValue;
     }
 }
 

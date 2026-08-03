@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -129,7 +130,12 @@ public:
     };
 
     // Default physical coverage lengths (plan section 4).
-    static constexpr float kDefaultLengths[kCascadeCount] = {2048.0f, 512.0f, 128.0f, 32.0f};
+    // Deliberately NOT exact 4x ratios (2048/545/149/41): the tiling period of
+    // the combined field is the lcm of these lengths, and the old strict
+    // {2048,512,128,32} repeated the identical pattern every 512m/2048m,
+    // which showed as regular stripes from a top-down camera. Each L_c stays
+    // above its cascade's max wavelength (545>256, 149>64, 41>16).
+    static constexpr float kDefaultLengths[kCascadeCount] = {2048.0f, 545.0f, 149.0f, 41.0f};
 
     // ------------------------------------------------------------------
     // Lifecycle
@@ -199,6 +205,14 @@ public:
     // requires a rebuild).
     void setSeaState(float level);
     float seaState() const { return seaState_; }
+    // R5: secondary (crossing) wave-system energy ratio, 0..1 (0 disables).
+    // The primary scale is renormalized by 1/sqrt(1+r^2) so the total energy
+    // (and Hs / foam crest gate) stays unchanged. Marks the spectrum dirty.
+    void setSecondaryRatio(float ratio) {
+        secondaryRatio_ = (std::clamp)(ratio, 0.0f, 1.0f);
+        markSpectrumDirty();
+    }
+    float secondaryRatio() const { return secondaryRatio_; }
     // Total RMS wave height (foam crest gate reference).
     float sigmaTotal() const { return sigmaTotal_; }
 
@@ -320,6 +334,8 @@ private:
     bool resourceDirty_ = false;
     // Sea State 0-10 (Beaufort-like). Default 2 ~ current 6-bft calibration.
     float seaState_ = 2.0f;
+    // R5: secondary crossing wave-system energy ratio (0 = disabled).
+    float secondaryRatio_ = 0.35f;
     // Throttle timer for the debug readback (see refreshSpectrumMaxAbs).
     float maxAbsReadTimer_ = 0.0f;
 };

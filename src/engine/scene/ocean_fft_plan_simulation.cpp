@@ -197,11 +197,22 @@ void OceanFftPlanSimulation::initialize() {
     // and the complementary band weights.
     for (int c = 0; c < kCascadeCount; ++c) {
         SpectrumParams& primary = spectra_[c * 2 + 0];
-        primary.windAngle     = 0.0f;
-        // Wider directional spread (research D1-lite): breaks the single-
-        // direction "整齐" look with crossing-wave texture.
-        primary.spreadBlend   = 0.8f;
-        primary.swell         = 0.5f;
+        // Per-cascade wind direction (research D2): offsetting each cascade's
+        // wind angle breaks the parallel wave-train stripes when looking
+        // top-down — the long swell (C0) crosses the main wind sea (C1)
+        // instead of running parallel to it.
+        constexpr float kWindAngle[kCascadeCount] = {0.0f, 0.35f, -0.30f, 0.5f};
+        primary.windAngle     = kWindAngle[c];
+        // Directional spread (research D1): spreadBlend mixes a broad
+        // (2/pi)cos^2 kernel with a focused Cosine-2s kernel — a HIGH value
+        // means FOCUSED (narrow), not wider. The old 0.8 concentrated ~80%
+        // of the energy into a ±15° band at the peak frequency, which made
+        // the top-down view show parallel, sine-like wave trains. 0.4 keeps
+        // the swell directional but lets the crossing texture read.
+        primary.spreadBlend   = 0.4f;
+        // swell adds 16*tanh(..)*swell^2 to the spread exponent s (narrows
+        // the lobe); lowering it widens the spread.
+        primary.swell         = 0.2f;
         primary.gamma         = 3.3f;
         // shortWaveFade 0.05: with the C3 band now extending to 0.5 m
         // (k=12.57), the fade must stay exp(-0.05^2*12.57^2) ~= 0.67 there
@@ -211,10 +222,13 @@ void OceanFftPlanSimulation::initialize() {
         // scale / windSpeed / fetch are set by setSeaState() below.
 
         SpectrumParams& secondary = spectra_[c * 2 + 1];
-        secondary.scale        = 0.0f;   // disabled by default
-        secondary.windAngle    = 0.5f;
+        secondary.scale        = 0.0f;   // armed by setSeaState() below
+        // R5: the secondary wave system crosses the primary at ~69° (1.2 rad),
+        // alternating sign per cascade so adjacent wavelength bands are not
+        // all aligned — this is what breaks the top-down parallel stripes.
+        secondary.windAngle    = primary.windAngle + (c % 2 == 0 ? 1.2f : -1.2f);
         secondary.spreadBlend  = 0.4f;
-        secondary.swell        = 0.8f;
+        secondary.swell        = 1.0f;   // narrow lobe: crisp crossing wave trains
         secondary.gamma        = 1.0f;
         secondary.shortWaveFade = 0.05f;
         spectrumWindSpeed_[c * 2 + 1] = 12.0f;
@@ -260,10 +274,20 @@ void OceanFftPlanSimulation::setSeaState(float level) {
     // SPECTRUM level (not the render-time cascade weight) so slopeData and
     // the normal lighting scale together with the geometry.
     constexpr float kCascadeScaleWeight[kCascadeCount] = {0.29f, 0.86f, 1.71f, 2.29f};
+    // R5: secondary crossing wave system. With independent random phases the
+    // total variance is the SUM of both systems' variances, so the primary is
+    // renormalized by 1/sqrt(1+r^2) and the secondary gets r — per-k-point
+    // energy (primary^2 + secondary^2) equals the old single-spectrum value,
+    // keeping Hs and the foam crest gate unchanged.
+    const float r = secondaryRatio_;
+    const float primNorm = 1.0f / std::sqrt(1.0f + r * r);
     for (int c = 0; c < kCascadeCount; ++c) {
         spectrumWindSpeed_[c * 2 + 0] = U;
         spectrumFetch_[c * 2 + 0]     = F;
-        spectra_[c * 2 + 0].scale     = scale * kCascadeScaleWeight[c];
+        spectra_[c * 2 + 0].scale     = scale * kCascadeScaleWeight[c] * primNorm;
+        spectrumWindSpeed_[c * 2 + 1] = U;
+        spectrumFetch_[c * 2 + 1]     = F;
+        spectra_[c * 2 + 1].scale     = scale * kCascadeScaleWeight[c] * r;
     }
     markSpectrumDirty();
     engine::core::Logger::info(
@@ -1932,7 +1956,7 @@ void OceanFftPlanSimulation::dispatchInitialSpectrum() {
             "uSpectrumSize", "uGravity", "uWaterDepth", "uGlobalAmplitude",
             "uCascade", "uPhysicalLength", "uMinWavelength", "uMaxWavelength",
             "uWindSpeed", "uWindAngle", "uFetch", "uSpreadBlend", "uSwell",
-            "uGamma", "uShortWaveFade", "uScale"};
+            "uGamma", "uShortWaveFade", "uScale", "uSeed", "uSpectrumSlot"};
         std::string report;
         for (const char* n : names) {
             const int loc = glGetUniformLocation(spectrumProgram_, n);
@@ -1953,44 +1977,58 @@ void OceanFftPlanSimulation::dispatchInitialSpectrum() {
     glUniform1f(glGetUniformLocation(spectrumProgram_, "uGravity"),      global_.gravity);
     glUniform1f(glGetUniformLocation(spectrumProgram_, "uWaterDepth"),   global_.waterDepth);
     glUniform1f(glGetUniformLocation(spectrumProgram_, "uGlobalAmplitude"), global_.globalAmplitude);
-    glUniform1f(glGetUniformLocation(spectrumProgram_, "uSeed"),         global_.seed);
 
     const int groups = kFftSize / 8;
 
     for (int c = 0; c < kCascadeCount; ++c) {
-        // Only the primary spectrum participates in the initial spectrum for
-        // now; the secondary is added later when the SSBO path is wired.
-        const SpectrumParams& sp = spectra_[c * 2 + 0];
-        const CascadeParams&  cp = cascades_[c];
+        const CascadeParams& cp = cascades_[c];
+        // R5: two spectra per cascade — slot 0 (primary, overwrites the
+        // texture) and slot 1 (secondary crossing wave system, accumulates
+        // via GL_READ_WRITE). A secondary with scale <= 0 is skipped, which
+        // restores the single-spectrum behavior exactly.
+        for (int s = 0; s < 2; ++s) {
+            const SpectrumParams& sp = spectra_[c * 2 + s];
+            if (s == 1 && sp.scale <= 0.0f) {
+                continue;
+            }
 
-        glUniform1i(glGetUniformLocation(spectrumProgram_, "uCascade"), c);
-        glUniform1f(glGetUniformLocation(spectrumProgram_, "uPhysicalLength"), cp.physicalLength);
-        glUniform1f(glGetUniformLocation(spectrumProgram_, "uMinWavelength"),  cp.minWavelength);
-        glUniform1f(glGetUniformLocation(spectrumProgram_, "uMaxWavelength"),  cp.maxWavelength);
-        glUniform1f(glGetUniformLocation(spectrumProgram_, "uWindSpeed"),      spectrumWindSpeed_[c * 2 + 0]);
-        glUniform1f(glGetUniformLocation(spectrumProgram_, "uWindAngle"),      sp.windAngle);
-        glUniform1f(glGetUniformLocation(spectrumProgram_, "uFetch"),          spectrumFetch_[c * 2 + 0]);
-        glUniform1f(glGetUniformLocation(spectrumProgram_, "uSpreadBlend"),    sp.spreadBlend);
-        glUniform1f(glGetUniformLocation(spectrumProgram_, "uSwell"),          sp.swell);
-        glUniform1f(glGetUniformLocation(spectrumProgram_, "uGamma"),          sp.gamma);
-        glUniform1f(glGetUniformLocation(spectrumProgram_, "uShortWaveFade"),  sp.shortWaveFade);
-        glUniform1f(glGetUniformLocation(spectrumProgram_, "uScale"),          sp.scale);
+            glUniform1i(glGetUniformLocation(spectrumProgram_, "uCascade"), c);
+            glUniform1i(glGetUniformLocation(spectrumProgram_, "uSpectrumSlot"), s);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uPhysicalLength"), cp.physicalLength);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uMinWavelength"),  cp.minWavelength);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uMaxWavelength"),  cp.maxWavelength);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uWindSpeed"),      spectrumWindSpeed_[c * 2 + s]);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uWindAngle"),      sp.windAngle);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uFetch"),          spectrumFetch_[c * 2 + s]);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uSpreadBlend"),    sp.spreadBlend);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uSwell"),          sp.swell);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uGamma"),          sp.gamma);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uShortWaveFade"),  sp.shortWaveFade);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uScale"),          sp.scale);
+            // Independent random phase for the secondary system (different
+            // uSeed => decorrelated Gaussian field; the slot also enters the
+            // shader-side seed hash).
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uSeed"),
+                        global_.seed + (s == 1 ? 7.0f : 0.0f));
 
-        // Dispatch one layer of the 2D array per cascade. The image is bound
-        // layered (GL_TRUE) so uCascade selects the layer via imageStore.
-        glBindImageTexture(0, initialSpectrumTex_, 0, GL_TRUE, 0,
-                           GL_WRITE_ONLY, GL_RGBA32F);
-        glDispatchCompute(groups, groups, 1);
-        const GLenum err = glGetError();
-        if (err != GL_NO_ERROR) {
-            engine::core::Logger::error(
-                "OceanFftPlanSimulation: GL error 0x" + std::to_string(err)
-                + " after spectrum dispatch cascade " + std::to_string(c));
+            // Dispatch one layer of the 2D array per cascade. The image is
+            // bound layered (GL_TRUE) so uCascade selects the layer. Slot 0
+            // overwrites (writeonly); slot 1 accumulates (read-write).
+            glBindImageTexture(0, initialSpectrumTex_, 0, GL_TRUE, 0,
+                               s == 1 ? GL_READ_WRITE : GL_WRITE_ONLY, GL_RGBA32F);
+            glDispatchCompute(groups, groups, 1);
+            const GLenum err = glGetError();
+            if (err != GL_NO_ERROR) {
+                engine::core::Logger::error(
+                    "OceanFftPlanSimulation: GL error 0x" + std::to_string(err)
+                    + " after spectrum dispatch cascade " + std::to_string(c)
+                    + " slot " + std::to_string(s));
+            }
         }
     }
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
     glUseProgram(0);
-    engine::core::Logger::info("OceanFftPlanSimulation: initial spectrum generated (4 cascades).");
+    engine::core::Logger::info("OceanFftPlanSimulation: initial spectrum generated (4 cascades x 2 spectra).");
 
     // One-shot Phase 2 acceptance diagnostics (plan section 45):
     //   * spectrum is not all-zero

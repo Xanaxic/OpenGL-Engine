@@ -20,7 +20,9 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(rgba32f, binding = 0) uniform writeonly image2DArray uInitialSpectrum;
+// R5: not writeonly — the secondary spectrum dispatch loads the primary's
+// result and accumulates (two crossing wave systems per cascade).
+layout(rgba32f, binding = 0) uniform image2DArray uInitialSpectrum;
 
 // Per-cascade uniforms set by the CPU before each dispatch.
 uniform int   uSpectrumSize;
@@ -42,6 +44,7 @@ uniform float uGamma;
 uniform float uShortWaveFade;
 uniform float uScale;
 uniform float uSeed;       // global simulation seed (plan section 6)
+uniform int   uSpectrumSlot;  // R5: 0 = primary (overwrite), 1 = secondary (accumulate)
 
 const float PI = 3.141592653589793;
 
@@ -229,18 +232,27 @@ void main() {
                               * sqrt(2.0 * max(bandScale, 0.0));
 
         // Deterministic Gaussian random phase (plan section 6): the seed must
-        // include pixel x, pixel y, cascade index, and the global seed so
+        // include pixel x, pixel y, cascade index, the spectrum slot (R5:
+        // primary vs secondary must be decorrelated), and the global seed so
         // that (a) the spectrum is stable across frames for a fixed seed, and
         // (b) different seeds and different cascades produce decorrelated
         // random amplitudes.
         const uint seed = uint(texel.x) * 2654435761u
                         + uint(texel.y) * 40503u
                         + uint(uCascade) * 0x9E3779B9u
+                        + uint(uSpectrumSlot) * 0x9E3779B9u
                         + floatBitsToUint(uSeed) * 0x7F4A7C15u;
         const float g1 = gaussian(seed);
         const float g2 = gaussian(seed + 0x9E3779B9u);
         h0 = vec2(g1, g2) * amplitude;
     }
 
-    imageStore(uInitialSpectrum, ivec3(texel, uCascade), vec4(h0, 0.0, 0.0));
+    // R5: slot 0 overwrites (primary resets the texture), slot 1 accumulates
+    // the secondary wave system. Out-of-band texels write h0 = 0, so the
+    // accumulate leaves the primary's value untouched there.
+    vec2 outH = h0;
+    if (uSpectrumSlot == 1) {
+        outH += imageLoad(uInitialSpectrum, ivec3(texel, uCascade)).rg;
+    }
+    imageStore(uInitialSpectrum, ivec3(texel, uCascade), vec4(outH, 0.0, 0.0));
 }
