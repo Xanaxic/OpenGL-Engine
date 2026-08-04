@@ -305,8 +305,15 @@ void OceanFftPlanContent::renderOcean() const {
     glUniform1f(glGetUniformLocation(program_, "uFoamNormalScale"),    foamNormalScale);
     glUniform1f(glGetUniformLocation(program_, "uFoamNormalFadeStart"), foamNormalFadeStart);
     glUniform1f(glGetUniformLocation(program_, "uFoamNormalFadeEnd"),   foamNormalFadeEnd);
-    // Banding fix A: world-space foam intensity variation wavelength.
-    glUniform1f(glGetUniformLocation(program_, "uFoamVariationScale"), foamVariationScale);
+    // Banding fix A2: two-layer world-space foam intensity variation.
+    glUniform1f(glGetUniformLocation(program_, "uFoamVariationScale"),    foamVariationScale);
+    glUniform1f(glGetUniformLocation(program_, "uFoamVariationScale2"),   foamVariationScale2);
+    glUniform1f(glGetUniformLocation(program_, "uFoamVariationStrength"), foamVariationStrength);
+    // Emergence modulation: world-space time-drifting noise, breaks the
+    // synchronized crest-foam breathing.
+    glUniform1f(glGetUniformLocation(program_, "uFoamEmergenceScale"),    foamEmergenceScale);
+    glUniform1f(glGetUniformLocation(program_, "uFoamEmergenceSpeed"),    foamEmergenceSpeed);
+    glUniform1f(glGetUniformLocation(program_, "uFoamEmergenceStrength"), foamEmergenceStrength);
     glUniform1f(glGetUniformLocation(program_, "uMaxEnvironmentMip"),  maxEnvironmentMip_);
     glUniform1i(glGetUniformLocation(program_, "uDebugMode"),          debugShadingMode);
 

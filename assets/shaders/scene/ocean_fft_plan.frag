@@ -51,10 +51,21 @@ uniform float uFoamNormalStrength;    // ~0.25
 uniform float uFoamNormalScale;       // ~3.0 (noise period ~0.33 m)
 uniform float uFoamNormalFadeStart;   // ~20 m
 uniform float uFoamNormalFadeEnd;     // ~80 m
-// Banding fix A: world-space variation wavelength for the foam intensity
-// modulation (~1.5x the smallest cascade length, 64 m -> ~96 m). Aperiodic
-// world-space noise, so it breaks the tile repetition.
-uniform float uFoamVariationScale;    // ~96 m
+// Banding fix A: world-space variation for the foam intensity modulation.
+// Two aperiodic noise layers: layer 1 wavelength ~1.5x the C3 tile period
+// (64 m -> ~96 m), layer 2 ~2x the C2 tile period (128 m -> 256 m, so
+// adjacent C2 copies get ~180 deg phase shift = max strength difference).
+uniform float uFoamVariationScale;      // layer 1 wavelength (~96 m)
+uniform float uFoamVariationScale2;     // layer 2 wavelength (~256 m)
+uniform float uFoamVariationStrength;   // +- amplitude (~0.25)
+// Emergence modulation: breaks the "all crests foam in sync" breathing
+// (foam generation is a deterministic function of the spectrum phases, so
+// every location's crest foam appeared/disappeared at the same wave
+// period). A world-space noise rolling with time gives each location an
+// independent phase, so successive crests foam with varying strength.
+uniform float uFoamEmergenceScale;      // spatial scale (~32 m)
+uniform float uFoamEmergenceSpeed;      // noise drift (m/s, ~5)
+uniform float uFoamEmergenceStrength;   // +- amplitude (~0.3)
 uniform float uMaxEnvironmentMip;     // reflection LOD range
 
 // Debug view selector (plan section 44): 0 = final, 1 = normal,
@@ -194,16 +205,29 @@ void fftField(vec2 worldXZ, out vec3 disp, out vec2 slope,
         foam    += uFoamWeight[c] * aDisp * fc.x;
         foamOld += uFoamWeight[c] * aDisp * fc.y;
     }
-    // Banding fix A: the foam fields tile at their cascade lengths (C3 now
-    // 64 m); a world-space hash noise — APERIODIC, any tile-local random
-    // would repeat with the tile — modulates the foam intensity +-25% at
-    // ~96 m wavelength so adjacent tile copies differ in strength and the
+    // Banding fix A2: the foam fields tile at their cascade lengths (C3
+    // 64 m, C2 128 m); two aperiodic world-space hash noise layers modulate
+    // the foam intensity so adjacent tile copies differ in strength and the
     // eye cannot lock the repetition (perception research: discrete
-    // high-contrast blobs are locked in ~3x3 repeats). Same factor on both
-    // channels, so the aged ratio is unaffected. Applied before the bias
-    // clamp so the modulation is not truncated.
-    vec2 variationGrad;
-    const float variation = 0.75 + 0.5 * foamNoiseGrad(worldXZ / uFoamVariationScale, variationGrad);
+    // high-contrast blobs are locked in ~3x3 repeats). Layer 1 (96 m)
+    // covers the C3 period, layer 2 (256 m, 180 deg phase across a C2
+    // copy) covers the C2 period; 60/40 mix.
+    // Emergence modulation (same spot): a world-space noise drifting with
+    // time (~5 m/s, 32 m scale -> ~6 s fluctuation per location) gives each
+    // location an independent phase, so successive wave crests foam with
+    // varying strength instead of all breathing in sync at the wave period.
+    // Both factors apply to both channels (aged ratio unaffected), before
+    // the bias clamp so the modulation is not truncated. Uses uTime (the
+    // scaled scene time), so pausing freezes the emergence like the waves.
+    vec2 vg1, vg2, eg;
+    const float n1 = foamNoiseGrad(worldXZ / uFoamVariationScale, vg1);
+    const float n2 = foamNoiseGrad(worldXZ / uFoamVariationScale2 + 37.7, vg2);
+    const float noiseMix = 0.6 * n1 + 0.4 * n2;
+    const float emergence = 1.0 + uFoamEmergenceStrength
+        * (2.0 * foamNoiseGrad(worldXZ / uFoamEmergenceScale
+                               + vec2(uTime * uFoamEmergenceSpeed), eg) - 1.0);
+    const float variation = (1.0 + uFoamVariationStrength * (2.0 * noiseMix - 1.0))
+                          * emergence;
     foam *= variation;
     foamOld *= variation;
     // Total coverage keeps the old semantics (foamStrength / glint / mip

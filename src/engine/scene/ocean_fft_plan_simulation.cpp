@@ -137,11 +137,17 @@ void OceanFftPlanSimulation::initialize() {
     buildVisualProgram();
     engine::core::Logger::info("OceanFftPlanSimulation: programs built.");
 
-    // Per-cascade foam contribution weights (plan section 29): long swells
-    // (C0) must NOT foam; mid waves (C2) and short chop (C3) carry the
-    // whitecaps. C3 lowered to 0.45: with the crest gate it still foams the
-    // most (short waves fold most), but no longer tiles the whole surface.
-    constexpr float kFoamWeights[kCascadeCount] = {0.0f, 0.5f, 1.0f, 0.45f};
+    // Per-cascade foam contribution weights (plan section 29), rebalanced
+    // by physical breaking rate (user-approved): whitecaps come from the
+    // SHORT wind-sea waves breaking, long swell (C0/C1) barely breaks —
+    // so long waves get little foam and mid/short waves carry the white
+    // caps. C1 0.15 (was 0.5): its crest foam formed big solid slabs that
+    // dominated the view; C2 0.9 + C3 0.55 (were 0.35/0.35): the silky
+    // fine foam the user likes (C3 raised 0.35 -> 0.55 to bring back the
+    // non-crest chop foam after the narrow-band tuning). The compression
+    // low-pass (GPT cut 5) keeps the many-small-crests "comma" pattern
+    // from becoming individual islands.
+    constexpr float kFoamWeights[kCascadeCount] = {0.0f, 0.15f, 0.9f, 0.8f};
 
     // Per-cascade physical coverage (plan section 4).
     for (int c = 0; c < kCascadeCount; ++c) {
@@ -1592,6 +1598,9 @@ void OceanFftPlanSimulation::dispatchAssembleMaps(float simTime, float deltaTime
     glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamOldDecayRate"), foam_.foamOldDecayRate);
     glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamAgingTransferRate"), foam_.foamAgingTransferRate);
     glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamSmoothRadius"), foam_.foamSmoothRadius);
+    // Crest-curvature gate (slope second difference, narrows the band).
+    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamCurvStart"), foam_.foamCurvStart);
+    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamCurvFull"),  foam_.foamCurvFull);
     glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamCrestGate"), foam_.foamCrestGate);
 
     glBindImageTexture(0, fftWorkB_, 0, GL_TRUE, 0,

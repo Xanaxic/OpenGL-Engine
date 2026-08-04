@@ -96,11 +96,13 @@ public:
         //   threshold 1.0: J < 1 (any compression) produces foam — the
         //     "det < 1" semantics of Crest; normalized C=(1-J) grades it.
         //   addRate 6.0: steady state F* = addRate*C/decay = 2.0*C.
-        // Foam-band width (user-approved A): threshold 0.85 means only the
-        // deep-compression crest core (J < 0.85, compression > 15%) foams —
-        // the whitecap band narrows to the actual breaking zone instead of
-        // the whole compressed area (was 1.0 = any compression foams).
-        float jacobianThreshold  = 0.85f;
+        // Foam-band width (user-approved): the J<1 compression zone spans
+        // the wave's whole front half (crest front to top), so thresholding
+        // at 0.85 left a multi-metre band that hid the crest. 0.55 keeps
+        // only the deep-compression breaking core (J < ~0.5, a narrow band
+        // at the crest tip; C1's tiny J swings ~0.03 never reach it, so
+        // long-swell foam slabs disappear by construction).
+        float jacobianThreshold  = 0.55f;
         // Phase 2 P2: floor suppression. 0.05 (was 0.03) — the soft
         // threshold band [0.05, 0.075] additionally narrows the band and
         // kills the faint all-surface haze; below C2's deep crest
@@ -108,19 +110,32 @@ public:
         float minimumCompression = 0.05f;
         float foamAddRate        = 6.0f;
         // Phase 3 P5 two-channel aging: fresh bursts (fast decay, half-life
-        // 0.17 s at 4.0) + aged gray lingering (half-life 0.69 s at 1.0).
-        // Steady total = addRate*C*(1/dF + t/(dF*dO)) = 2.25*C at the
-        // defaults (aged share 33%). Tuning traps: t < dO (else O* > F*),
-        // and a too-small dO only shows after ~3/dO s of accumulated gray.
+        // 0.17 s at 4.0) + aged gray lingering (half-life 0.35 s at 2.0).
+        // Steady total = addRate*C*(1/dF + t/(dF*dO)) = 2.0*C at the
+        // defaults (aged share 20%). dO raised to 2.0 (was 1.0): the tail
+        // only ~1 s / 3-5 m, so foam hugs the crest instead of smearing
+        // several metres behind it and hiding the crest shape.
         float foamFreshDecayRate   = 4.0f;   // was foamDecayRate (3.0)
-        float foamOldDecayRate     = 1.0f;
+        float foamOldDecayRate     = 2.0f;
         float foamAgingTransferRate = 0.5f;
         // Phase 3 P6: 5-tap smoothing radius (texels) over the advected old
         // foam field, 0 = off. Mean-preserving low-pass: steady state
         // unchanged, smears the ~1-2 texel hash-jitter grain.
         float foamSmoothRadius     = 1.0f;
-        // Crest height gate: foam only above ~gate*sigma (upper wave part).
-        float foamCrestGate      = 0.5f;
+        // Crest-curvature gate (user-approved): birth is gated by the
+        // slope second difference NORMALIZED by the local slope magnitude
+        // (curvature/slope — dimensionless, ~sea-state independent; an
+        // absolute curvature gate killed C2 entirely, since curvature
+        // scales with amplitude*wavenumber^2: C2 ~0.02 vs C3 ~0.8).
+        // Gate [0.02, 0.1]: a C2 crest ~0.07 (partial, peaks at the tip),
+        // C3 ~0.5+ (open), C1 <0.03 (long swell stays foam-free).
+        float foamCurvStart        = 0.02f;
+        float foamCurvFull         = 0.1f;
+        // Crest height gate: foam only above ~gate*sigma. 0.4 (was 0.3):
+        // the vertical band stays narrow (the horizontal width is set by
+        // the curvature gate) while restoring a bit of the non-crest foam
+        // that the 0.3 gate had removed.
+        float foamCrestGate      = 0.4f;
         // Phase 3 P9: brightened fresh-foam color (whitecap albedo ~0.5 in
         // linear, games typically push brighter); the aged tint is derived
         // in the render content (foamOldColorScale, ~0.55 -> flat gray,

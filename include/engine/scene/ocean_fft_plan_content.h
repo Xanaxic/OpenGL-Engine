@@ -125,10 +125,21 @@ public:
     float foamNormalScale     = 3.0f;
     float foamNormalFadeStart = 20.0f;
     float foamNormalFadeEnd   = 80.0f;
-    // Banding fix A: world-space foam intensity variation wavelength (~1.5x
-    // the smallest cascade length: C3 64 m -> ~96 m). Breaks the foam-tile
-    // "copy-paste" repetition in top-down view.
-    float foamVariationScale  = 96.0f;
+    // Banding fix A2: world-space foam intensity variation — two noise
+    // layers (layer 1 ~1.5x the C3 tile period 64 m -> 96 m, layer 2 ~2x
+    // the C2 tile period 128 m -> 256 m) modulate the foam strength so
+    // adjacent tile copies differ. Breaks the foam-tile "copy-paste"
+    // repetition in top-down view.
+    float foamVariationScale    = 96.0f;
+    float foamVariationScale2   = 256.0f;
+    float foamVariationStrength = 0.25f;
+    // Emergence modulation: breaks the synchronized crest-foam breathing
+    // (all locations foamed at the same wave period). World-space noise
+    // drifting with time — 32 m scale, ~5 m/s drift -> ~6 s fluctuation
+    // per location, +-30%.
+    float foamEmergenceScale    = 32.0f;
+    float foamEmergenceSpeed    = 5.0f;
+    float foamEmergenceStrength = 0.3f;
     // Shading debug view (plan section 44): 0=final 1=normal 2=fresnel
     // 3=specular 4=scatter 5=env reflection 6=foam 7=LOD level
     int debugShadingMode = 0;
