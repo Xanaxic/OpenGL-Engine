@@ -249,6 +249,15 @@ public:
     // requires a rebuild).
     void setSeaState(float level);
     float seaState() const { return seaState_; }
+    // Swell band (true low-frequency secondary spectrum): intensity 0..1,
+    // directionOffsetDeg relative to each cascade's primary wind angle,
+    // JONSWAP peak-shape gamma (1..7), and peak wavelength in meters
+    // (150..1500). Re-derives the swell fetch from the wavelength, rewrites
+    // all four secondary slots, and marks the spectrum dirty. The intensity
+    // persists across setSeaState() calls.
+    void setSwellParams(float intensity, float directionOffsetDeg,
+                        float gamma, float wavelengthM);
+    float swellIntensity() const { return swellIntensity_; }
     // Total RMS wave height (foam crest gate reference).
     float sigmaTotal() const { return sigmaTotal_; }
 
@@ -369,6 +378,9 @@ private:
     // Total RMS height sqrt(sum sigma_c^2); the TES foam crest gate uses it
     // so whitecaps land on the TOTAL wave crests (P1-4).
     float sigmaTotal_ = 1.0f;
+    // Hs (significant wave height, m) from the last setSeaState(); the
+    // acceptance reference for sigmaTotal_ (target = lastHs_/4 * globalAmplitude).
+    float lastHs_ = 0.0f;
     // Phase 7: per-field peak per cascade (centered-gray debug view gains).
     float fieldMaxAll_[kCascadeCount][kFieldCount] = {};
     float fieldMax_[kFieldCount] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
@@ -378,6 +390,10 @@ private:
     bool resourceDirty_ = false;
     // Sea State 0-10 (Beaufort-like). Default 2 ~ current 6-bft calibration.
     float seaState_ = 2.0f;
+    // Swell-band intensity (0..1): the secondary low-frequency spectrum's
+    // share of each cascade's primary energy. Persists across setSeaState()
+    // so a sea-state change never swallows the swell.
+    float swellIntensity_ = 0.3f;
     // Throttle timer for the debug readback (see refreshSpectrumMaxAbs).
     float maxAbsReadTimer_ = 0.0f;
     // Phase 3 P7b: foam prewarm timer. After initialize()/resource rebuild
