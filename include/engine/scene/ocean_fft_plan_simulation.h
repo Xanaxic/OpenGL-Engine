@@ -156,7 +156,13 @@ public:
     };
 
     // Default physical coverage lengths (plan section 4).
-    static constexpr float kDefaultLengths[kCascadeCount] = {2048.0f, 512.0f, 128.0f, 32.0f};
+    // C3 64 (was 32): halves the C3 foam-tile repetition period (foam tiles
+    // are GL_REPEAT, so C3's foam pattern repeated every 32 m — "copy-paste
+    // foam" in top-down view; 64 m + the world-space intensity modulation
+    // in the frag shader break the perceived repetition). The C3 wavelength
+    // band [0.5, 16] m is defined by kMin/kMax, not by L; at L=64 the
+    // 0.5 m shortest wave still has 8 texels/wave.
+    static constexpr float kDefaultLengths[kCascadeCount] = {2048.0f, 512.0f, 128.0f, 64.0f};
 
     // ------------------------------------------------------------------
     // Lifecycle

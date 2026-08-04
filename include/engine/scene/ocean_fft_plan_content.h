@@ -125,6 +125,10 @@ public:
     float foamNormalScale     = 3.0f;
     float foamNormalFadeStart = 20.0f;
     float foamNormalFadeEnd   = 80.0f;
+    // Banding fix A: world-space foam intensity variation wavelength (~1.5x
+    // the smallest cascade length: C3 64 m -> ~96 m). Breaks the foam-tile
+    // "copy-paste" repetition in top-down view.
+    float foamVariationScale  = 96.0f;
     // Shading debug view (plan section 44): 0=final 1=normal 2=fresnel
     // 3=specular 4=scatter 5=env reflection 6=foam 7=LOD level
     int debugShadingMode = 0;

@@ -20,7 +20,9 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(rgba32f, binding = 0) uniform writeonly image2DArray uInitialSpectrum;
+// READ_WRITE (not writeonly): the secondary spectrum dispatch (crossing
+// swell, uAccumulate=1) reads back the primary's H0 and adds to it.
+layout(rgba32f, binding = 0) uniform image2DArray uInitialSpectrum;
 
 // Per-cascade uniforms set by the CPU before each dispatch.
 uniform int   uSpectrumSize;
@@ -32,7 +34,8 @@ uniform float uGravity;
 uniform float uWaterDepth;
 uniform float uGlobalAmplitude;
 
-// Per-spectrum uniforms (primary for this cascade).
+// Per-spectrum uniforms (primary for this cascade; the CPU re-dispatches
+// with different values for the secondary crossing swell).
 uniform float uWindSpeed;
 uniform float uWindAngle;
 uniform float uFetch;
@@ -42,6 +45,10 @@ uniform float uGamma;
 uniform float uShortWaveFade;
 uniform float uScale;
 uniform float uSeed;       // global simulation seed (plan section 6)
+// 1 = add this dispatch's H0 to the existing field (secondary spectrum);
+// 0 = overwrite (primary). The secondary uses a different uSeed offset so
+// its random phases are independent of the primary's (no interference).
+uniform int   uAccumulate;
 
 const float PI = 3.141592653589793;
 
@@ -242,5 +249,10 @@ void main() {
         h0 = vec2(g1, g2) * amplitude;
     }
 
+    // Secondary (crossing swell) dispatch accumulates on the primary's H0;
+    // same-invocation same-texel read/write has no cross-thread hazard.
+    if (uAccumulate == 1) {
+        h0 += imageLoad(uInitialSpectrum, ivec3(texel, uCascade)).rg;
+    }
     imageStore(uInitialSpectrum, ivec3(texel, uCascade), vec4(h0, 0.0, 0.0));
 }

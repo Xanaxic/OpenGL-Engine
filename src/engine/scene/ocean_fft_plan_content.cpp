@@ -305,6 +305,8 @@ void OceanFftPlanContent::renderOcean() const {
     glUniform1f(glGetUniformLocation(program_, "uFoamNormalScale"),    foamNormalScale);
     glUniform1f(glGetUniformLocation(program_, "uFoamNormalFadeStart"), foamNormalFadeStart);
     glUniform1f(glGetUniformLocation(program_, "uFoamNormalFadeEnd"),   foamNormalFadeEnd);
+    // Banding fix A: world-space foam intensity variation wavelength.
+    glUniform1f(glGetUniformLocation(program_, "uFoamVariationScale"), foamVariationScale);
     glUniform1f(glGetUniformLocation(program_, "uMaxEnvironmentMip"),  maxEnvironmentMip_);
     glUniform1i(glGetUniformLocation(program_, "uDebugMode"),          debugShadingMode);
 

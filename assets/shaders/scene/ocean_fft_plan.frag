@@ -51,6 +51,10 @@ uniform float uFoamNormalStrength;    // ~0.25
 uniform float uFoamNormalScale;       // ~3.0 (noise period ~0.33 m)
 uniform float uFoamNormalFadeStart;   // ~20 m
 uniform float uFoamNormalFadeEnd;     // ~80 m
+// Banding fix A: world-space variation wavelength for the foam intensity
+// modulation (~1.5x the smallest cascade length, 64 m -> ~96 m). Aperiodic
+// world-space noise, so it breaks the tile repetition.
+uniform float uFoamVariationScale;    // ~96 m
 uniform float uMaxEnvironmentMip;     // reflection LOD range
 
 // Debug view selector (plan section 44): 0 = final, 1 = normal,
@@ -94,6 +98,31 @@ float debugWaveHeight(vec2 xz, out vec2 grad) {
     float c = uDebugAmp * uDebugFreq * cos(phase);
     grad = c * uDebugDir;
     return h;
+}
+
+// Phase 3 P8: foam micro-normal grain / variation. Integer hash value
+// noise with the ANALYTIC gradient (4 hashes per octave, no central-
+// difference overhead; the smoothstep derivative du is exact). Defined
+// BEFORE fftField, which uses it for the world-space foam variation
+// (banding fix A). The noise is aperiodic in world space, so it breaks
+// the GL_REPEAT tile repetition of the foam fields.
+float foamHash(ivec2 p) {
+    uint n = uint(p.x) * 374761393u + uint(p.y) * 668265263u;
+    n = (n ^ (n >> 13)) * 1274126177u;
+    return float((n ^ (n >> 16)) & 0xFFFFu) / 65535.0;
+}
+float foamNoiseGrad(vec2 p, out vec2 grad) {
+    const vec2 i = floor(p);
+    const vec2 f = p - i;
+    const vec2 u = f * f * (3.0 - 2.0 * f);
+    const vec2 du = 6.0 * f * (1.0 - f);
+    const float h00 = foamHash(ivec2(i));
+    const float h10 = foamHash(ivec2(i) + ivec2(1, 0));
+    const float h01 = foamHash(ivec2(i) + ivec2(0, 1));
+    const float h11 = foamHash(ivec2(i) + ivec2(1, 1));
+    grad = vec2(mix(h10 - h00, h11 - h01, u.y) * du.x,
+                mix(h01 - h00, h11 - h10, u.x) * du.y);
+    return mix(mix(h00, h10, u.x), mix(h01, h11, u.x), u.y);
 }
 
 // Phase 8a/8c: FFT field sampling (plan sections 31, 34, 36, 35, 30), moved
@@ -165,6 +194,18 @@ void fftField(vec2 worldXZ, out vec3 disp, out vec2 slope,
         foam    += uFoamWeight[c] * aDisp * fc.x;
         foamOld += uFoamWeight[c] * aDisp * fc.y;
     }
+    // Banding fix A: the foam fields tile at their cascade lengths (C3 now
+    // 64 m); a world-space hash noise — APERIODIC, any tile-local random
+    // would repeat with the tile — modulates the foam intensity +-25% at
+    // ~96 m wavelength so adjacent tile copies differ in strength and the
+    // eye cannot lock the repetition (perception research: discrete
+    // high-contrast blobs are locked in ~3x3 repeats). Same factor on both
+    // channels, so the aged ratio is unaffected. Applied before the bias
+    // clamp so the modulation is not truncated.
+    vec2 variationGrad;
+    const float variation = 0.75 + 0.5 * foamNoiseGrad(worldXZ / uFoamVariationScale, variationGrad);
+    foam *= variation;
+    foamOld *= variation;
     // Total coverage keeps the old semantics (foamStrength / glint / mip
     // bias chain unchanged); the aged share is computed from the raw
     // (pre-bias) pair for the color grading.
@@ -191,28 +232,6 @@ float smithLambda(float x, float alpha) {
     }
     float denom = 3.535 * a + 2.181 * a * a;
     return (1.0 - 1.259 * a + 0.396 * a * a) / max(denom, 1e-4);
-}
-
-// Phase 3 P8: foam micro-normal grain. Integer hash value noise with the
-// ANALYTIC gradient (4 hashes per octave, no central-difference overhead;
-// the smoothstep derivative du is exact).
-float foamHash(ivec2 p) {
-    uint n = uint(p.x) * 374761393u + uint(p.y) * 668265263u;
-    n = (n ^ (n >> 13)) * 1274126177u;
-    return float((n ^ (n >> 16)) & 0xFFFFu) / 65535.0;
-}
-float foamNoiseGrad(vec2 p, out vec2 grad) {
-    const vec2 i = floor(p);
-    const vec2 f = p - i;
-    const vec2 u = f * f * (3.0 - 2.0 * f);
-    const vec2 du = 6.0 * f * (1.0 - f);
-    const float h00 = foamHash(ivec2(i));
-    const float h10 = foamHash(ivec2(i) + ivec2(1, 0));
-    const float h01 = foamHash(ivec2(i) + ivec2(0, 1));
-    const float h11 = foamHash(ivec2(i) + ivec2(1, 1));
-    grad = vec2(mix(h10 - h00, h11 - h01, u.y) * du.x,
-                mix(h01 - h00, h11 - h10, u.x) * du.y);
-    return mix(mix(h00, h10, u.x), mix(h01, h11, u.x), u.y);
 }
 
 void main() {

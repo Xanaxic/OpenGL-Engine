@@ -201,11 +201,25 @@ void OceanFftPlanSimulation::initialize() {
     // and the complementary band weights.
     for (int c = 0; c < kCascadeCount; ++c) {
         SpectrumParams& primary = spectra_[c * 2 + 0];
-        primary.windAngle     = 0.0f;
+        // Phase 1 of the "top-down banding" fix (see the banding research):
+        // stagger each cascade's wind direction so wave crests are never
+        // parallel across scales — C0 long swell crossed -8 deg, the C1
+        // main wind sea near-aligned (+5 deg keeps the dominant direction),
+        // C2 mid waves and C3 chop spread further. spreadBlend 0.5 (was
+        // 0.8: 50/50 wide/narrow lobes -> shorter crests) and swell 0.2
+        // (was 0.5: the swell term NARROWS the peak lobe, ~+/-10 deg half
+        // width -> now ~+/-15 deg). Directional spreading is normalized,
+        // so total energy / sigma / foam amount are unchanged.
+        static constexpr float kWindAngle[kCascadeCount] = {
+            -0.1396f,   // C0: -8 deg (long swell crossed)
+             0.0873f,   // C1: +5 deg (dominant wind sea, near-aligned)
+            -0.2618f,   // C2: -15 deg
+             0.3491f};  // C3: +20 deg (chop most dispersed)
+        primary.windAngle     = kWindAngle[c];
         // Wider directional spread (research D1-lite): breaks the single-
         // direction "整齐" look with crossing-wave texture.
-        primary.spreadBlend   = 0.8f;
-        primary.swell         = 0.5f;
+        primary.spreadBlend   = 0.5f;
+        primary.swell         = 0.2f;
         primary.gamma         = 3.3f;
         // shortWaveFade 0.05: with the C3 band now extending to 0.5 m
         // (k=12.57), the fade must stay exp(-0.05^2*12.57^2) ~= 0.67 there
@@ -215,14 +229,20 @@ void OceanFftPlanSimulation::initialize() {
         // scale / windSpeed / fetch are set by setSeaState() below.
 
         SpectrumParams& secondary = spectra_[c * 2 + 1];
-        secondary.scale        = 0.0f;   // disabled by default
-        secondary.windAngle    = 0.5f;
+        // Crossing swell (Phase 2 of the banding fix): enabled in
+        // setSeaState with 30% of the primary's energy. Wind direction
+        // staggered +40 deg from THIS cascade's primary (crests never
+        // parallel across the two systems), narrow focused lobe
+        // (spreadBlend low + swell high -> swell-like), no spectral
+        // overshoot (gamma 1.0), long fetch -> longer swell waves.
+        secondary.scale        = 0.0f;   // set in setSeaState
+        secondary.windAngle    = kWindAngle[c] + 0.6981f;   // +40 deg
         secondary.spreadBlend  = 0.4f;
         secondary.swell        = 0.8f;
         secondary.gamma        = 1.0f;
         secondary.shortWaveFade = 0.05f;
-        spectrumWindSpeed_[c * 2 + 1] = 12.0f;
-        spectrumFetch_[c * 2 + 1]     = 300000.0f;
+        spectrumWindSpeed_[c * 2 + 1] = 10.0f;    // swell: moderate wind
+        spectrumFetch_[c * 2 + 1]     = 800000.0f; // long fetch
     }
 
     // Apply the default Sea State (sets U/F/scale for the primary spectra).
@@ -270,6 +290,11 @@ void OceanFftPlanSimulation::setSeaState(float level) {
         spectrumWindSpeed_[c * 2 + 0] = U;
         spectrumFetch_[c * 2 + 0]     = F;
         spectra_[c * 2 + 0].scale     = scale * kCascadeScaleWeight[c];
+        // Crossing swell (banding fix Phase 2): 30% of the primary's
+        // energy per cascade — sigma_total grows ~sqrt(1 + 0.3^2) ~ 4.4%,
+        // acceptable; its +40-deg direction breaks the parallel-crest
+        // banding that survives at high sea states.
+        spectra_[c * 2 + 1].scale     = scale * kCascadeScaleWeight[c] * 0.3f;
     }
     markSpectrumDirty();
     engine::core::Logger::info(
@@ -2051,8 +2076,6 @@ void OceanFftPlanSimulation::dispatchInitialSpectrum() {
     const int groups = kFftSize / 8;
 
     for (int c = 0; c < kCascadeCount; ++c) {
-        // Only the primary spectrum participates in the initial spectrum for
-        // now; the secondary is added later when the SSBO path is wired.
         const SpectrumParams& sp = spectra_[c * 2 + 0];
         const CascadeParams&  cp = cascades_[c];
 
@@ -2068,12 +2091,37 @@ void OceanFftPlanSimulation::dispatchInitialSpectrum() {
         glUniform1f(glGetUniformLocation(spectrumProgram_, "uGamma"),          sp.gamma);
         glUniform1f(glGetUniformLocation(spectrumProgram_, "uShortWaveFade"),  sp.shortWaveFade);
         glUniform1f(glGetUniformLocation(spectrumProgram_, "uScale"),          sp.scale);
+        glUniform1i(glGetUniformLocation(spectrumProgram_, "uAccumulate"), 0);
 
         // Dispatch one layer of the 2D array per cascade. The image is bound
         // layered (GL_TRUE) so uCascade selects the layer via imageStore.
+        // READ_WRITE: the secondary (crossing swell) dispatch reads the
+        // primary's H0 back and accumulates.
         glBindImageTexture(0, initialSpectrumTex_, 0, GL_TRUE, 0,
-                           GL_WRITE_ONLY, GL_RGBA32F);
+                           GL_READ_WRITE, GL_RGBA32F);
         glDispatchCompute(groups, groups, 1);
+
+        // Crossing swell (banding fix Phase 2): secondary spectrum at
+        // +40 deg from the primary, accumulated on top. Different uSeed
+        // offset (99991) -> independent random phases (the seed formula
+        // mixes in floatBitsToUint(uSeed)); swell parameters set in
+        // initialize(), energy in setSeaState().
+        const SpectrumParams& sec = spectra_[c * 2 + 1];
+        if (sec.scale > 0.0f) {
+            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uSeed"), global_.seed + 99991.0f);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uWindSpeed"), spectrumWindSpeed_[c * 2 + 1]);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uWindAngle"), sec.windAngle);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uFetch"),     spectrumFetch_[c * 2 + 1]);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uSpreadBlend"), sec.spreadBlend);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uSwell"),     sec.swell);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uGamma"),     sec.gamma);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uShortWaveFade"), sec.shortWaveFade);
+            glUniform1f(glGetUniformLocation(spectrumProgram_, "uScale"),     sec.scale);
+            glUniform1i(glGetUniformLocation(spectrumProgram_, "uAccumulate"), 1);
+            glDispatchCompute(groups, groups, 1);
+        }
+
         const GLenum err = glGetError();
         if (err != GL_NO_ERROR) {
             engine::core::Logger::error(
