@@ -748,6 +748,67 @@ omega >= 1e-6
 gamma >= 1e-4
 ```
 
+## 8.4 涌浪带（Swell band）
+
+引擎为每个级联配置两套 JONSWAP 频谱（`spectra_[c*2]` 与 `spectra_[c*2+1]`，共 8 套），构成双谱设计。
+
+**主谱 = 本地风浪**。`spectrumWindSpeed_[c*2]` / `spectrumFetch_[c*2]` 由 `setSeaState(seaState)` 按海况等级写入，U/F 全部来自 UI 海况；γ 较低、风区短，能量集中在短波高频，模拟当下海面的风浪。
+
+**次级谱 = 长程涌浪**。独立于海况等级，固定配置为：
+
+```text
+windSpeed   = 5.0 m/s
+fetch       ≈ 8.88e6 m（≈8880 km）
+gamma       = 6.0
+swell       = 0.8
+spreadBlend = 0.4
+windAngle   = 本级联主谱方向 + 40°（0.6981 rad）
+```
+
+该配置推得的峰角频率 `omega_p ≈ 0.30 rad/s`，对应主波长 λ ≈ 700 m，落入 C0 长波带（256-2048 m）。方向相对主谱偏移 +40°，形成与本地风浪交叉的独立涌浪系统。
+
+### 8.4.1 参数↔控件映射
+
+| 滑块控件 | 内部字段 | 说明 |
+| --- | --- | --- |
+| Swell Intensity | `swellIntensity_` | 持久乘数，默认 0.3；`setSeaState` 中作用于次级谱 `scale * kCascadeScaleWeight[c] * swellIntensity_`，海况切换不吞并该值 |
+| Swell Direction | `spectra_[c*2+1].windAngle` | 方向偏移（度），相对本级联主谱方向；`setSwellParams` 写入 |
+| Swell Gamma | `spectra_[c*2+1].gamma` | 峰值增强系数，clamp 到 [1, 7]，非有限值回退 6.0 |
+| Swell Wavelength | `spectrumFetch_[c*2+1]` | 滑块给出目标波长 λ，经 λ→fetch 逆公式反推 fetch 后写入 |
+
+### 8.4.2 λ→fetch 逆公式
+
+给定目标波长 λ（clamp 到 [150, 1500] m，非有限值回退 700 m），先求峰角频率，再反推风区长度：
+
+$$
+\omega_p=
+\sqrt{
+\frac{2\pi g}{\lambda}
+}
+$$
+
+$$
+F=
+\frac{g^2}{U_{\text{swell}}}
+\left(
+\frac{22}{\omega_p}
+\right)^{1/0.33}
+$$
+
+其中 U_swell = 5.0 m/s（constexpr `kSwellWindSpeed`），g 为场景重力（global_.gravity，≤ 0 时回退 9.81）。`setSwellParams(intensity, directionOffsetDeg, gamma, wavelengthM)` 对全部 4 个次级槽位执行该推导，并调用 `markSpectrumDirty()` 触发频谱重建（重建触发条件见 §24.1，windSpeed/fetch/gamma/spreadBlend/swell 均需重建）。
+
+### 8.4.3 sigma_total 归一化
+
+为把能量向长波倾斜，级联权重从 `{0.29, 0.86, 1.71, 2.29}` 重新平衡为 `{1.1, 1.0, 1.4, 2.2}`：
+
+- 旧 Σw² = 8.9919，新 Σw² = 9.01，偏差 < 0.3%。
+- Σw² ≈ 9.0 只是初始启发值，不构成能量守恒的证明：次级谱 wind/fetch/γ 变化会改变谱积分，总能量随之变化。
+- 权威校验是 GPU 实测回读的 `sigmaTotal` 与目标 `lastHs/4 × globalAmplitude` 对比，相对误差 `|relErr| < 25%` 为通过标准（见 §46 自动验收测试）。
+
+### 8.4.4 已知限制
+
+FFT 海面在每 2048 m 重复一次（2048 m 周期）。这是 FFT 路线（用户明确选择 FFT-only）的固有代价，本设计未应用 Gerstner 平铺修复；Gerstner 仅以禁止/未来工作形式见 §48，未实施。
+
 ---
 
 # 9. 有限水深 TMA 修正
