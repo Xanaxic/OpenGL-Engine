@@ -4,13 +4,14 @@
 //   slope normals + Fresnel + Beckmann specular + Smith masking
 //   + environment reflection + wave-peak scatter + foam blending.
 //
-// Foam note: the dynamic foam field is produced by Phase 10 (not yet
-// implemented). The blend is driven by the explicit uFoamStrength uniform
-// (default 0) so no fake foam texture is introduced (plan section 48).
+// Quadtree LOD refactor: the FFT field (displacement/slope/foam) that used
+// to be evaluated per-vertex in the TES is now evaluated PER PIXEL with
+// texture() (automatic mip selection from screen derivatives), so short
+// waves render in full resolution regardless of the vertex density — the
+// geometry carries the long waves, the normals and foam carry the detail.
 
 in vec3 vWorldPos;
-in vec3 vNormal;
-in float vFoam;   // Phase 10: accumulated Jacobian foam from the TES
+flat in float vLodLevel;   // quadtree LOD level (debug view 7)
 
 out vec4 FragColor;
 
@@ -40,11 +41,99 @@ uniform float uFoamRoughnessAdd;      // 0.4
 uniform float uMaxEnvironmentMip;     // reflection LOD range
 
 // Debug view selector (plan section 44): 0 = final, 1 = normal,
-// 2 = fresnel, 3 = specular, 4 = scatter, 5 = env reflection, 6 = foam.
+// 2 = fresnel, 3 = specular, 4 = scatter, 5 = env reflection, 6 = foam,
+// 7 = LOD level (quadtree).
 uniform int uDebugMode;
+
+// Per-pixel FFT field (moved from the TES).
+uniform sampler2DArray uDisplacementFoam;   // layer c: (Dx, Dy, Dz, foam)
+uniform sampler2DArray uSlopeData;          // layer c: (Sx, Sz), corrected
+uniform float uCascadeLength[4];            // L_c (m) per cascade
+uniform float uCascadeWeight[4];            // displacement weights
+uniform float uSlopeWeight[4];              // slope weights
+uniform float uFoamWeight[4];               // foam weights (plan 29/31)
+uniform float uFoamBias;                    // plan 31: foam offset b_c (~0.15)
+uniform float uFoamAdvection;               // foam rides the waves (~0.4)
+uniform float uFoamCrestGate;               // total-height crest gate (~0.5)
+uniform float uSigmaTotal;                  // total RMS height (crest gate ref)
+uniform int   uCascadeEnabled[4];           // per-cascade switch
+uniform float uDispFadeStart[4];
+uniform float uDispFadeEnd[4];
+uniform float uNormalFadeStart[4];
+uniform float uNormalFadeEnd[4];
+
+// R7: altitude-aware distance metric (same expression as the vertex shader).
+uniform float uLodAltitudeBlend;
+
+// Debug wave.
+uniform int   uDebugWaves;      // 1 = debug sine, 0 = FFT displacement map
+uniform float uDebugAmp;
+uniform float uDebugFreq;
+uniform vec2  uDebugDir;
+uniform float uTime;
 
 const float kWaterEta = 1.33;
 const float kF0       = 0.020;
+const float kMaxLodLevel = 11.0;   // matches kMaxLevel in the engine
+
+// Debug travelling sine wave on the XZ plane.
+float debugWaveHeight(vec2 xz, out vec2 grad) {
+    float phase = dot(uDebugDir, xz) * uDebugFreq + uTime * 2.0;
+    float h = uDebugAmp * sin(phase);
+    float c = uDebugAmp * uDebugFreq * cos(phase);
+    grad = c * uDebugDir;
+    return h;
+}
+
+// Phase 8a/8c: FFT field sampling (plan sections 31, 34, 36, 35, 30), moved
+// from the TES to per-pixel evaluation. texture() selects the mip level
+// from screen derivatives automatically, which is more accurate here than
+// the old distance-based textureLod. Displacement and slope are fetched in
+// the same loop with the exact same UV so the normal belongs to the
+// displaced point.
+//
+// Foam is ADVECTED: the foam field is sampled at the water-parcel grid
+// position (worldXZ - advection*disp.xz) so the foam rides the waves.
+void fftField(vec2 worldXZ, out vec3 disp, out vec2 slope, out float foam) {
+    disp  = vec3(0.0);
+    slope = vec2(0.0);
+    foam  = 0.0;
+    // R7: effective eye distance, VERBATIM the vertex-shader expression so
+    // geometry density, texture mip and cascade fades stay consistent.
+    const vec2 dXZ = worldXZ - uCameraPos.xz;
+    const float dist = sqrt(dot(dXZ, dXZ)
+                          + uLodAltitudeBlend * uLodAltitudeBlend * uCameraPos.y * uCameraPos.y);
+    for (int c = 0; c < 4; ++c) {
+        if (uCascadeEnabled[c] == 0) {
+            continue;
+        }
+        // NO fract() here: the textures use GL_REPEAT, and fract would make
+        // the UV jump at every wrap line, exploding the screen derivatives
+        // that automatic mip selection relies on (LOD would spike to the
+        // coarsest mip on a 1-2px band — the visible "tile grid" seams).
+        const vec2 uv = worldXZ / max(uCascadeLength[c], 1e-4);
+        const vec4 d = texture(uDisplacementFoam, vec3(uv, float(c)));
+        const vec2 s = texture(uSlopeData, vec3(uv, float(c))).rg;
+
+        const float aDisp = 1.0 - smoothstep(uDispFadeStart[c], uDispFadeEnd[c], dist);
+        const float aNorm = 1.0 - smoothstep(uNormalFadeStart[c], uNormalFadeEnd[c], dist);
+        disp  += uCascadeWeight[c] * aDisp * d.xyz;
+        slope += uSlopeWeight[c] * aNorm * s;
+    }
+
+    const vec2 advXZ = worldXZ - uFoamAdvection * disp.xz;
+    for (int c = 0; c < 4; ++c) {
+        if (uCascadeEnabled[c] == 0) {
+            continue;
+        }
+        const vec2 uvF = advXZ / max(uCascadeLength[c], 1e-4);  // no fract (REPEAT + auto mip)
+        const float f  = texture(uDisplacementFoam, vec3(uvF, float(c))).a;
+        const float aDisp = 1.0 - smoothstep(uDispFadeStart[c], uDispFadeEnd[c], dist);
+        foam += uFoamWeight[c] * aDisp * f;
+    }
+    foam = clamp(foam - uFoamBias, 0.0, 1.0);
+    foam *= smoothstep(0.0, uFoamCrestGate * max(uSigmaTotal, 1e-4), disp.y);
+}
 
 // Beckmann normal distribution (plan section 38).
 float beckmannD(float ndh, float alpha) {
@@ -68,8 +157,22 @@ float smithLambda(float x, float alpha) {
 }
 
 void main() {
-    // --- Geometry (plan section 36): slope normals from the TES ---
-    vec3 N = normalize(vNormal);
+    // --- Per-pixel surface (plan section 36): slope normals + foam ---
+    vec3 N;
+    float rawFoam;
+    if (uDebugWaves == 1) {
+        vec2 grad;
+        float h = debugWaveHeight(vWorldPos.xz, grad);
+        N = normalize(vec3(-grad.x, 1.0, -grad.y));
+        rawFoam = 0.0;
+    } else {
+        vec3 disp;
+        vec2 slope;
+        fftField(vWorldPos.xz, disp, slope, rawFoam);
+        // N = normalize(-Sx, 1, -Sz); normalStrength applied once here.
+        N = normalize(vec3(-slope.x, 1.0, -slope.y));
+    }
+
     N = normalize(vec3(N.x * uNormalStrength, N.y, N.z * uNormalStrength));
 
     vec3 L = normalize(uSunDirection);
@@ -84,24 +187,13 @@ void main() {
     float F = kF0 + (1.0 - kF0) * pow(1.0 - ndv, 5.0);
 
     // --- Sun glint specular (plan section 38, research P0) ---
-    // The highlight uses a specular-only amplified normal (sharp, discrete
-    // glints instead of a wide soft patch) and its own LOW roughness
-    // (0.025 + foam*0.3: foam widens the highlight into white diffuse). The
-    // sparkle term thresholds ndh to break the sun streak into glints like
-    // a real sea; the base weight 0.5 keeps non-sparkle regions dim so the
-    // glints read as small discrete dots, not big heavy discs. The surface
-    // roughness (uRoughness) still drives the environment reflection LOD.
-    const float foam = clamp(vFoam * uFoamStrength, 0.0, 1.0);
+    const float foam = clamp(rawFoam * uFoamStrength, 0.0, 1.0);
     const float hdv = max(dot(H, V), 0.0);
     const float hdl = max(dot(H, L), 0.0);
     const float alpha = max(uRoughness, 0.01);
     const vec3 Nspec = normalize(vec3(N.x * uSpecNormalStrength, N.y,
                                       N.z * uSpecNormalStrength));
     const float ndhS = max(dot(Nspec, H), 0.0);
-    // Very low roughness shrinks the highlight angular width, and the
-    // strict sparkle threshold (0.999) keeps only near-perfect half-angle
-    // alignments bright, so each glint is a small discrete dot instead of a
-    // big disc.
     const float alphaSun = 0.015 + foam * 0.3;
     const float Ds = beckmannD(ndhS, alphaSun);
     const float Gs = 1.0 / (1.0 + smithLambda(hdv, alphaSun)
@@ -120,25 +212,13 @@ void main() {
     // --- Wave-peak + view/light scatter (plan section 40) ---
     float hPeak = max(vWorldPos.y, 0.0);
     float backlight = pow(max(dot(L, -V), 0.0), 4.0);
-    // Plan: P = (0.5 - 0.5 L.N)^3. Clamp the base to >= 0 so floating-point
-    // L.N slightly above 1 cannot produce NaN via pow(negative, 3).
     float peakBack = pow(max(0.5 - 0.5 * dot(L, N), 0.0), 3.0);
     float k2 = uViewScatterStrength * ndv * ndv;
     float k3 = uLightScatterStrength * ndl;
     vec3 scatter = (k2 + k3) * uWaterScatterColor * uSunColor;
 
     // --- Backlight transmission (research P1): crest thin-water scatter ---
-    // Sunlight passing through the crest water: Beer-Lambert absorption with
-    // red absorbed most, so backlit crests glow green-cyan. The gates are
-    // deliberately LOOSE — measured visibility: backlight^4 * peakBack^3
-    // shrank the term to ~0.01 at the default camera. Now linear backlight
-    // (visible within ~60 deg of looking away from the sun) and a squared
-    // peak gate with threshold 0.35 keep the effect clearly visible.
     const float backlightSoft = max(dot(L, -V), 0.0);
-    // STRICT back-facing gate: transmission only on surfaces whose normal
-    // points AWAY from the sun (L.N < 0). The old (0.35 - 0.5*L.N)^2 leaked
-    // onto mid-lit sun-facing slopes (L.N in 0..0.7), which the user saw as
-    // "朝光斑的一侧也有变化".
     const float peakSoft = pow(max(-dot(L, N), 0.0), 2.0);
     vec3 transmit = uSunColor * backlightSoft * peakSoft
                   * exp(-uAbsorption * 3.0) * uTransmissionStrength;
@@ -147,21 +227,12 @@ void main() {
     // Plan: C_bubble = bubbleDensity * bubbleColor (no sun term).
     scatter += uBubbleDensity * uBubbleColor;
 
-    // --- Foam blend (plan section 41): foam mixes in a white color; the
-    // roughness increase is already inside the sun glint (alphaSun) ---
-    // Plan: C_waterFinal = (1 - F) * C_scatter + C_specular + C_reflection,
-    // where F is the Fresnel term (section 37), NOT the foam value.
-    // Foam is LIT (self-audit P1-5): the raw 0.65 foam color was DARKER than
-    // the bright Fresnel-reflected water at grazing angles — "dirty grey
-    // patches". Simple lambert response keeps foam brighter than water.
+    // --- Foam blend (plan section 41) ---
     vec3 waterFinal = (1.0 - F) * scatter + specular + reflection;
     vec3 foamLit = uFoamColor * (0.35 + 0.65 * (0.5 + 0.5 * ndl));
     vec3 color = mix(waterFinal, foamLit, foam);
 
     // --- Distance fog / atmospheric perspective (research P0) ---
-    // Exponential fog blended toward the horizon sky color; removes the hard
-    // horizon edge and gives the view depth. Applied BEFORE the debug views
-    // so the diagnostic modes stay fog-free.
     const float dist = length(vWorldPos.xz - uCameraPos.xz);
     const float fogFactor = 1.0 - exp(-uFogDensity * dist);
     const vec3 horizonColor = textureLod(uEnvironment,
@@ -181,6 +252,8 @@ void main() {
         color = reflection;
     } else if (uDebugMode == 6) {
         color = vec3(foam);
+    } else if (uDebugMode == 7) {
+        color = mix(vec3(0.2, 0.4, 1.0), vec3(1.0, 0.3, 0.2), vLodLevel / kMaxLodLevel);
     }
 
     FragColor = vec4(color, 1.0);

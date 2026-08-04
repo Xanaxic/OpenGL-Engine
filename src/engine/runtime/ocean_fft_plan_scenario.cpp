@@ -77,7 +77,9 @@ void OceanFftPlanScenario::onRender(engine::renderer::RenderContext& context) {
     context.setSceneContent(&oceanContent_);
 
     const float aspect     = static_cast<float>(width_) / static_cast<float>(height_);
-    const glm::mat4 proj   = glm::perspective(glm::radians(camera->Zoom), aspect, 0.1f, 2000.0f);
+    // Match the fixed quadtree ocean extent; the far edge is hidden by the
+    // original 0c305a9 fog treatment.
+    const glm::mat4 proj   = glm::perspective(glm::radians(camera->Zoom), aspect, 0.1f, 8192.0f);
     const glm::mat4 view   = camera->GetViewMatrix();
 
     oceanContent_.setFrameData(
@@ -292,7 +294,15 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
     builder.addSliderFloat("foam_strength",    "Foam Strength",    oceanContent_.foamStrength,        0.0f, 2.0f);
     builder.addChoice(
         "shading_debug_mode", "Shading Debug", oceanContent_.debugShadingMode,
-        {"Final", "Normal", "Fresnel", "Specular", "Scatter", "Env Reflection", "Foam"});
+        {"Final", "Normal", "Fresnel", "Specular", "Scatter", "Env Reflection", "Foam", "LOD Level"});
+
+    builder.addSliderFloat("lod_distance_factor", "LOD Distance Factor",
+                           oceanContent_.lodDistanceFactor, 2.0f, 32.0f);
+    builder.addToggle("lod_morph", "LOD Morph (seams)", oceanContent_.lodMorphEnabled);
+    builder.addChoice("lod_grid", "Tile Grid", oceanContent_.lodGridCells == 32 ? 1 : 0,
+                      {"17x17 vertices", "33x33 vertices"});
+    builder.addSliderFloat("lod_altitude_blend", "Altitude Blend",
+                           oceanContent_.lodAltitudeBlend, 0.0f, 1.0f);
 }
 
 void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& change) {
@@ -361,6 +371,14 @@ void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& chang
         oceanContent_.foamStrength = change.floatValue;
     } else if (change.id == "shading_debug_mode") {
         oceanContent_.debugShadingMode = change.intValue;
+    } else if (change.id == "lod_distance_factor") {
+        oceanContent_.lodDistanceFactor = change.floatValue;
+    } else if (change.id == "lod_morph") {
+        oceanContent_.lodMorphEnabled = change.boolValue;
+    } else if (change.id == "lod_grid") {
+        oceanContent_.lodGridCells = (change.intValue == 1) ? 32 : 16;
+    } else if (change.id == "lod_altitude_blend") {
+        oceanContent_.lodAltitudeBlend = change.floatValue;
     }
 }
 
