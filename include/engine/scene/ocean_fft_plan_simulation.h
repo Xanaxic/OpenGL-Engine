@@ -96,13 +96,16 @@ public:
         //   threshold 1.0: J < 1 (any compression) produces foam — the
         //     "det < 1" semantics of Crest; normalized C=(1-J) grades it.
         //   addRate 6.0: steady state F* = addRate*C/decay = 2.0*C.
-        float jacobianThreshold  = 1.0f;
-        // Phase 2 P2: floor suppression. 0.03 kills the faint all-surface
-        // haze (steady state F* = addRate*C/decay = 2*C, so C=0.03 -> 4%
-        // barely-visible foam everywhere); the soft-threshold top edge is
-        // 0.045, below C2's minimum crest compression ~0.08, so C2's weak
-        // foam survives. Keep <= 0.05 (C2 headroom).
-        float minimumCompression = 0.03f;
+        // Foam-band width (user-approved A): threshold 0.85 means only the
+        // deep-compression crest core (J < 0.85, compression > 15%) foams —
+        // the whitecap band narrows to the actual breaking zone instead of
+        // the whole compressed area (was 1.0 = any compression foams).
+        float jacobianThreshold  = 0.85f;
+        // Phase 2 P2: floor suppression. 0.05 (was 0.03) — the soft
+        // threshold band [0.05, 0.075] additionally narrows the band and
+        // kills the faint all-surface haze; below C2's deep crest
+        // compression ~0.2, so crest foam survives.
+        float minimumCompression = 0.05f;
         float foamAddRate        = 6.0f;
         // Phase 3 P5 two-channel aging: fresh bursts (fast decay, half-life
         // 0.17 s at 4.0) + aged gray lingering (half-life 0.69 s at 1.0).

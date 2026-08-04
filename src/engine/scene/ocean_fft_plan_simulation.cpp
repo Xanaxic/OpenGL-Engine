@@ -178,7 +178,11 @@ void OceanFftPlanSimulation::initialize() {
         // Per-cascade choppy strength (plan 26): long swells fold easily
         // (small lambda), short chop needs strong lambda for sharp crests.
         // Effective lambda = global.lambdaX * cascade.lambdaX (assemble).
-        constexpr float kLambdaBase[kCascadeCount] = {0.8f, 1.2f, 1.7f, 2.0f};
+        // C3 1.5 (was 2.0): C3's J swings are ~lambda*sigma*k with k~6, so
+        // lambda 2.0 kept foam even at near-calm sea states (see the
+        // seaGate in the assemble shader); 1.5 weakens the low-state
+        // compression while keeping the high-state chop.
+        constexpr float kLambdaBase[kCascadeCount] = {0.8f, 1.2f, 1.7f, 1.5f};
         cascades_[c].lambdaX = kLambdaBase[c];
         cascades_[c].lambdaZ = kLambdaBase[c];
     }

@@ -294,6 +294,12 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
     // Phase 3 P5/P6/P8: aging balance, smoothing and micro-grain tuning.
     // Aging traps: transfer must stay < old decay (else gray dominates);
     // a too-small old decay only shows after ~3/oldDecay seconds of gray.
+    // Foam-band width (user-approved A): threshold = how deep the
+    // compression must be (0.85 = >15% compression, narrow crest core;
+    // 1.0 = any compression, wide band); crest gate = how high on the wave
+    // the foam must sit.
+    builder.addSliderFloat("foam_threshold",  "Foam Band Width",  oceanFft_.foamParams().jacobianThreshold, 0.5f, 1.0f);
+    builder.addSliderFloat("foam_crest_gate", "Foam Crest Gate",  oceanFft_.foamParams().foamCrestGate, 0.1f, 1.0f);
     builder.addSliderFloat("foam_fresh_decay",    "Foam Fresh Decay",   oceanFft_.foamParams().foamFreshDecayRate, 2.0f, 10.0f);
     builder.addSliderFloat("foam_old_decay",      "Foam Old Decay",     oceanFft_.foamParams().foamOldDecayRate, 0.3f, 3.0f);
     builder.addSliderFloat("foam_aging_transfer", "Foam Aging Transfer", oceanFft_.foamParams().foamAgingTransferRate, 0.1f, 2.0f);
@@ -377,6 +383,10 @@ void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& chang
         oceanContent_.wavePeakStrength = change.floatValue;
     } else if (change.id == "foam_strength") {
         oceanContent_.foamStrength = change.floatValue;
+    } else if (change.id == "foam_threshold") {
+        oceanFft_.foamParams().jacobianThreshold = change.floatValue;
+    } else if (change.id == "foam_crest_gate") {
+        oceanFft_.foamParams().foamCrestGate = change.floatValue;
     } else if (change.id == "foam_fresh_decay") {
         oceanFft_.foamParams().foamFreshDecayRate = change.floatValue;
     } else if (change.id == "foam_old_decay") {

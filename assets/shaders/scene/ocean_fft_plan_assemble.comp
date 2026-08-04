@@ -181,7 +181,15 @@ void main() {
     // the regular short-wave tiling pattern breaks up. Phase 2 P1: the
     // jitter scrolls with the waves (uJitterScrollOffset) instead of being
     // frozen in the grid — edges crawl instead of sitting as static sawtooth.
-    const float thr = uJacobianThreshold * (1.0 + 0.15 * (hash21(texel + uJitterScrollOffset) - 0.5));
+    // Phase 3 FIX (calm-sea foam): the jitter must only NARROW the threshold
+    // (thr <= 1). With the old +/-7.5% band, half the texels had thr > 1, so
+    // J = 1 (ZERO compression, calm sea) still foamed there; the field then
+    // accumulated into visible patches that never disappear (measured:
+    // J ~ 1 +/- 0.03 on a calm sea vs thr up to 1.075 -> ~60% of texels
+    // produced full-strength foam). thr in [0.85, 1.0] means a texel foams
+    // only under REAL compression J < thr <= 1; the min() guard keeps the
+    // "any compression foams" Crest semantics even if threshold > 1.
+    const float thr = min(uJacobianThreshold * (1.0 - 0.15 * hash21(texel + uJitterScrollOffset)), 1.0);
     // NORMALIZED compression (self-audit P1-3): C = (thr-J)/thr in [0,1] so
     // mild compression yields weak foam and folds yield strong foam; the old
     // raw (thr-J) saturated instantly to 1.0 and only C3's deep folds ever
@@ -208,6 +216,17 @@ void main() {
     // ONLY crest gate — the render-side re-gate was removed (it defeated
     // the temporal decay and made foam breathe with the long swell).
     const float crestMask = smoothstep(0.0, uFoamCrestGate * max(uCascadeSigma, 1e-4), Dy);
+    // Calm-sea gate (calm-sea foam fix, part 2+3): gates foam by the
+    // cascade's actual RMS height so near-calm seas produce none. Why:
+    // J swings are ~lambda*sigma*k — C3's k~6 keeps its compression large
+    // even at small sigma (part 2), and C2's sigma only drops to ~0.14 m
+    // at the lowest sliders (sea state 0 + wave 0.5: Hs~1 m swell), where
+    // its crest compression (~5%) still exceeds the 0.045 soft threshold,
+    // leaving "wave-crest blobs" (part 3). Gate [0.13, 0.26]: sigma_c
+    // below 0.13 m (near-calm, incl. C2 at the lowest sliders) = NO foam,
+    // above 0.26 m full strength. Default sea state 2: C2 0.47 / C1 0.65
+    // = full, C3 0.196 = ~0.78 (slightly reduced, acceptable).
+    const float seaGate = smoothstep(0.13, 0.26, max(uCascadeSigma, 0.0));
     // FRAME-RATE-INDEPENDENT accumulation (self-audit P0-1): the growth term
     // must scale with dt — without it the steady state was ~addRate*C/
     // (decay*dt) ∝ 1/dt (foam doubled from 30 to 60 fps) and any C >= 0.008
@@ -223,7 +242,8 @@ void main() {
                        * smoothstep(uMinimumCompression,
                                     max(uMinimumCompression * 1.5, 1e-3),
                                     compression)
-                       * crestMask;
+                       * crestMask
+                       * seaGate;
     // Phase 3 P5: two-channel aging. The fresh channel bursts (fast decay,
     // half-life 0.17 s at 4.0), the aged channel lingers gray (half-life
     // 0.69 s at 1.0) and is fed by the transfer term using THIS frame's
