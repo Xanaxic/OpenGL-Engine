@@ -246,6 +246,15 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
     builder.addSliderFloat("wave_scale", "Wave Scale", oceanFft_.globalParams().globalAmplitude,
                            0.5f, 3.0f);
 
+    // --- Swell band controls ---
+    // Live-tuning of the low-frequency secondary spectrum (intensity /
+    // direction / peakedness / wavelength). Every change goes through
+    // setSwellParams, which rebuilds the spectrum itself.
+    builder.addSliderFloat("swell_intensity", "Swell Intensity", oceanFft_.swellIntensity(), 0.0f, 1.0f);
+    builder.addSliderFloat("swell_direction", "Swell Direction (deg)", swellDirDeg_, -90.0f, 90.0f);
+    builder.addSliderFloat("swell_gamma", "Swell Gamma", swellGamma_, 1.0f, 7.0f);
+    builder.addSliderFloat("swell_wavelength", "Swell Wavelength (m)", swellWavelength_, 150.0f, 1500.0f);
+
     // --- Phase 8a: per-cascade FFT displacement switches ---
     // Lets each cascade be enabled/disabled individually so the contribution
     // of every wavelength band can be inspected (plan 45 Phase 8 acceptance:
@@ -329,6 +338,19 @@ void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& chang
         // reads uGlobalAmplitude at rebuild time), so it needs a rebuild.
         oceanFft_.globalParams().globalAmplitude = change.floatValue;
         oceanFft_.markSpectrumDirty();
+    } else if (change.id == "swell_intensity") {
+        // Intensity feeds directly from the slider (do NOT read the old
+        // value first); setSwellParams clamps and marks the spectrum dirty.
+        oceanFft_.setSwellParams(change.floatValue, swellDirDeg_, swellGamma_, swellWavelength_);
+    } else if (change.id == "swell_direction") {
+        swellDirDeg_ = change.floatValue;
+        oceanFft_.setSwellParams(oceanFft_.swellIntensity(), swellDirDeg_, swellGamma_, swellWavelength_);
+    } else if (change.id == "swell_gamma") {
+        swellGamma_ = change.floatValue;
+        oceanFft_.setSwellParams(oceanFft_.swellIntensity(), swellDirDeg_, swellGamma_, swellWavelength_);
+    } else if (change.id == "swell_wavelength") {
+        swellWavelength_ = change.floatValue;
+        oceanFft_.setSwellParams(oceanFft_.swellIntensity(), swellDirDeg_, swellGamma_, swellWavelength_);
     } else if (change.id == "time_scale") {
         environmentState_.timeScale = change.floatValue;
     } else if (change.id == "ocean_time_scale") {

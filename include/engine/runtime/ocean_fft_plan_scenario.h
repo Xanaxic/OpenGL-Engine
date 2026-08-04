@@ -59,6 +59,11 @@ private:
     // Phase 8d: uniform scale applied to all cascade fade ranges when
     // syncing into the surface shader (plan section 35 tuning, no rebuild).
     float fadeScale_  = 1.0f;
+    // Swell band controls (plan section 24.x): mirrored into the secondary
+    // spectrum via OceanFftPlanSimulation::setSwellParams (rebuild-triggering).
+    float swellDirDeg_     = 40.0f;
+    float swellGamma_      = 6.0f;
+    float swellWavelength_ = 700.0f;
 };
 
 }  // namespace engine::runtime
