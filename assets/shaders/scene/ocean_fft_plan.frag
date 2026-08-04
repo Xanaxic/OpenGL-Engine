@@ -46,16 +46,14 @@ uniform float uMaxEnvironmentMip;     // reflection LOD range
 uniform int uDebugMode;
 
 // Per-pixel FFT field (moved from the TES).
-uniform sampler2DArray uDisplacementFoam;   // layer c: (Dx, Dy, Dz, foam)
+uniform sampler2DArray uDisplacementFoam;   // layer c: (Dx, Dy, Dz, foam mirror)
 uniform sampler2DArray uSlopeData;          // layer c: (Sx, Sz), corrected
+uniform sampler2DArray uFoamData;           // layer c: advected foam field
 uniform float uCascadeLength[4];            // L_c (m) per cascade
 uniform float uCascadeWeight[4];            // displacement weights
 uniform float uSlopeWeight[4];              // slope weights
 uniform float uFoamWeight[4];               // foam weights (plan 29/31)
 uniform float uFoamBias;                    // plan 31: foam offset b_c (~0.15)
-uniform float uFoamAdvection;               // foam rides the waves (~0.4)
-uniform float uFoamCrestGate;               // total-height crest gate (~0.5)
-uniform float uSigmaTotal;                  // total RMS height (crest gate ref)
 uniform int   uCascadeEnabled[4];           // per-cascade switch
 uniform float uDispFadeStart[4];
 uniform float uDispFadeEnd[4];
@@ -92,8 +90,12 @@ float debugWaveHeight(vec2 xz, out vec2 grad) {
 // the same loop with the exact same UV so the normal belongs to the
 // displaced point.
 //
-// Foam is ADVECTED: the foam field is sampled at the water-parcel grid
-// position (worldXZ - advection*disp.xz) so the foam rides the waves.
+// Foam is advected IN THE FIELD (temporal semi-Lagrangian, assemble pass):
+// the foam texture moves with the water parcels every frame, so the render
+// samples it at the SAME undisplaced position as the displacement — no
+// render-side re-offset and no render-side crest gate (the spawn gate in
+// the assemble pass is the only one; a re-gate here defeated the temporal
+// decay and made foam breathe with the long swell).
 void fftField(vec2 worldXZ, out vec3 disp, out vec2 slope, out float foam) {
     disp  = vec3(0.0);
     slope = vec2(0.0);
@@ -103,8 +105,13 @@ void fftField(vec2 worldXZ, out vec3 disp, out vec2 slope, out float foam) {
     const vec2 dXZ = worldXZ - uCameraPos.xz;
     const float dist = sqrt(dot(dXZ, dXZ)
                           + uLodAltitudeBlend * uLodAltitudeBlend * uCameraPos.y * uCameraPos.y);
+    // Per-cascade synthesized horizontal displacement — the foam field of
+    // cascade c lives in cascade c's REST grid, so the render must invert
+    // the choppy map with cascade c's OWN displacement.
+    vec2 dispCxz[4];
     for (int c = 0; c < 4; ++c) {
         if (uCascadeEnabled[c] == 0) {
+            dispCxz[c] = vec2(0.0);
             continue;
         }
         // NO fract() here: the textures use GL_REPEAT, and fract would make
@@ -117,22 +124,27 @@ void fftField(vec2 worldXZ, out vec3 disp, out vec2 slope, out float foam) {
 
         const float aDisp = 1.0 - smoothstep(uDispFadeStart[c], uDispFadeEnd[c], dist);
         const float aNorm = 1.0 - smoothstep(uNormalFadeStart[c], uNormalFadeEnd[c], dist);
-        disp  += uCascadeWeight[c] * aDisp * d.xyz;
+        const vec3 dC = uCascadeWeight[c] * aDisp * d.xyz;
+        disp  += dC;
+        dispCxz[c] = dC.xz;
         slope += uSlopeWeight[c] * aNorm * s;
     }
 
-    const vec2 advXZ = worldXZ - uFoamAdvection * disp.xz;
     for (int c = 0; c < 4; ++c) {
         if (uCascadeEnabled[c] == 0) {
             continue;
         }
-        const vec2 uvF = advXZ / max(uCascadeLength[c], 1e-4);  // no fract (REPEAT + auto mip)
-        const float f  = texture(uDisplacementFoam, vec3(uvF, float(c))).a;
+        // Inverse choppy mapping: the water parcel now at worldXZ sits at
+        // the rest position (worldXZ - disp_c) in cascade c's grid, and the
+        // foam field is stored in the rest grid — sample it there so the
+        // foam lands ON the crest instead of lagging a full displacement
+        // behind it. No fract (REPEAT + auto mip).
+        const vec2 uvF = (worldXZ - dispCxz[c]) / max(uCascadeLength[c], 1e-4);
+        const float f  = texture(uFoamData, vec3(uvF, float(c))).r;
         const float aDisp = 1.0 - smoothstep(uDispFadeStart[c], uDispFadeEnd[c], dist);
         foam += uFoamWeight[c] * aDisp * f;
     }
     foam = clamp(foam - uFoamBias, 0.0, 1.0);
-    foam *= smoothstep(0.0, uFoamCrestGate * max(uSigmaTotal, 1e-4), disp.y);
 }
 
 // Beckmann normal distribution (plan section 38).

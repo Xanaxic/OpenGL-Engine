@@ -143,6 +143,8 @@ public:
     unsigned int fourierDataTexture()      const { return fourierDataTex_; }
     unsigned int displacementFoamTexture() const { return displacementFoamTex_; }
     unsigned int slopeDataTexture()        const { return slopeDataTex_; }
+    // Current foam ping-pong buffer (flipped after each assemble pass).
+    unsigned int foamTexture() const { return foamTex_[foamIndex_]; }
     unsigned int debugDataTexture()        const { return debugDataTex_; }
     // One per-cascade visualization (RGBA8 2D) so each level can be inspected.
     unsigned int spectrumVisualTexture(int cascade) const {
@@ -267,6 +269,12 @@ private:
     unsigned int animatedSpectrumTex_ = 0;   // 1024x1024x4 RGBA32F (Phase 6: H(k,t))
     unsigned int displacementFoamTex_ = 0;   // 1024x1024x4 RGBA16F
     unsigned int slopeDataTex_        = 0;   // 1024x1024x4 RG16F
+    // Phase 1: ping-pong advected foam fields (1024x1024x4 RGBA16F, +mips).
+    // R = foam, G/B = displacement in texels (advection increment). The
+    // freshly written buffer is rendered; the other is the previous frame's
+    // field (sampled by the assemble pass, never its mips).
+    unsigned int foamTex_[2] = {0, 0};
+    int foamIndex_ = 0;                       // 0/1: freshly written buffer
     unsigned int debugDataTex_        = 0;   // 1024x1024x4 RGBA16F
     unsigned int spectrumVisualTex_[kCascadeCount] = {0, 0, 0, 0}; // RGBA8 per cascade
     unsigned int animatedVisualTex_[kCascadeCount] = {0, 0, 0, 0}; // Phase 6: H(k,t) per cascade

@@ -207,12 +207,14 @@ void OceanFftPlanContent::render(SceneRenderMode /*mode*/, Shader& /*shader*/) c
 
 void OceanFftPlanContent::setOceanSimulationData(unsigned int displacementFoam,
                                                  unsigned int slopeData,
+                                                 unsigned int foamData,
                                                  const float cascadeLengths[4],
                                                  const float displacementWeights[4],
                                                  const float slopeWeights[4],
                                                  const float foamWeights[4]) {
     displacementFoamTex_ = displacementFoam;
     slopeDataTex_        = slopeData;
+    foamDataTex_         = foamData;
     for (int i = 0; i < 4; ++i) {
         cascadeLength_[i]      = cascadeLengths[i];
         displacementWeight_[i] = displacementWeights[i];
@@ -308,23 +310,23 @@ void OceanFftPlanContent::renderOcean() const {
     // R7: altitude-aware distance metric (shared by vert mipLod/fade + frag fades).
     glUniform1f(glGetUniformLocation(program_, "uLodAltitudeBlend"), lodAltitudeBlend);
 
-    // Phase 8a/8c: FFT displacement + slope sampling (texture units 1 and 2;
-    // unit 0 is the environment cubemap below).
-    if (displacementFoamTex_ != 0 && slopeDataTex_ != 0) {
+    // Phase 8a/8c: FFT displacement + slope + foam sampling (texture units
+    // 1, 2 and 3; unit 0 is the environment cubemap below).
+    if (displacementFoamTex_ != 0 && slopeDataTex_ != 0 && foamDataTex_ != 0) {
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D_ARRAY, displacementFoamTex_);
         glUniform1i(glGetUniformLocation(program_, "uDisplacementFoam"), 1);
         glActiveTexture(GL_TEXTURE2);
         glBindTexture(GL_TEXTURE_2D_ARRAY, slopeDataTex_);
         glUniform1i(glGetUniformLocation(program_, "uSlopeData"), 2);
+        glActiveTexture(GL_TEXTURE3);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, foamDataTex_);
+        glUniform1i(glGetUniformLocation(program_, "uFoamData"), 3);
         glUniform1fv(glGetUniformLocation(program_, "uCascadeLength"), 4, cascadeLength_);
         glUniform1fv(glGetUniformLocation(program_, "uCascadeWeight"), 4, displacementWeight_);
         glUniform1fv(glGetUniformLocation(program_, "uSlopeWeight"), 4, slopeWeight_);
         glUniform1fv(glGetUniformLocation(program_, "uFoamWeight"), 4, foamWeight_);
         glUniform1f(glGetUniformLocation(program_, "uFoamBias"), foamBias_);
-        glUniform1f(glGetUniformLocation(program_, "uFoamAdvection"), foamAdvection_);
-        glUniform1f(glGetUniformLocation(program_, "uFoamCrestGate"), foamCrestGate_);
-        glUniform1f(glGetUniformLocation(program_, "uSigmaTotal"), sigmaTotal_);
         // Phase 8b: distance fades + viewport height (mip selection).
         glUniform1fv(glGetUniformLocation(program_, "uDispFadeStart"), 4, dispFadeStart_);
         glUniform1fv(glGetUniformLocation(program_, "uDispFadeEnd"), 4, dispFadeEnd_);

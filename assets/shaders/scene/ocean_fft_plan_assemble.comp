@@ -6,8 +6,9 @@
 // Decodes the inverse-FFT output (8 packed spatial fields, fourierData
 // layout, plan section 18) into the final simulation textures:
 //
-//   displacementFoam[c]: R = Dx'   G = Dy    B = Dz'   A = foam (0 until Ph. 10)
+//   displacementFoam[c]: R = Dx'   G = Dy    B = Dz'   A = foam (mirror copy)
 //   slopeData[c]:        R = Sx'   G = Sz'
+//   foam ping-pong[2]:   R = advected foam field (Phase 1 temporal sim)
 //
 // Steps:
 //   1. decode: fft layer c*2 = (Dx, Dz, Dy, Dxz), layer c*2+1 = (Sx, Sz, Dxx, Dzz)
@@ -19,25 +20,39 @@
 //      crests). The old |1+lambda*Dxx| made crests the flattest points of
 //      the surface (plastic look). The 0.1 floor guards the fold region
 //      (lambda*Dxx < -1 would flip the denominator); full fold handling
-//      (J < 0) is deferred to Phase 10 along with Jacobian foam.
+//      (J < 0) is deferred along with the fold foam.
 //
-// Foam alpha stays 0: the dynamic foam field is produced by Phase 10
-// (Jacobian-based, plan section 29). No fake foam is introduced (plan 48).
+// Foam (Phase 1, temporal semi-Lagrangian advection): the foam field lives
+// in a dedicated ping-pong pair of textures (plan section 29 + research).
+// The previous frame's foam is sampled at the PARCEL-TRACED position
+// x - lambda*D(x) (first-order backward Euler with the current-frame
+// choppy displacement; the parcel map is x' = x + lambda*D(x)), so foam
+// rides the crests, stretches in folds and trails behind the waves — the
+// old in-place read-modify-write left foam stuck to the grid while the
+// water moved past it. No fake foam is introduced (plan 48).
 // ---------------------------------------------------------------------------
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(rgba32f, binding = 0) uniform readonly  image2DArray uFftResult;
-// Phase 10: displacementFoam is READ_WRITE — the foam channel is a
-// per-texel read-modify-write (previous frame's foam -> decay -> add).
-// Same-invocation same-texel read/write has no cross-thread dependency.
-layout(rgba16f, binding = 1) uniform image2DArray uDisplacementFoam;
+// Phase 1: displacementFoam is WRITE_ONLY — the foam now lives in the
+// dedicated ping-pong pair below; its alpha keeps a mirror copy of the
+// foam for the debug/inspection paths (phase7Check reads it).
+layout(rgba16f, binding = 1) uniform writeonly image2DArray uDisplacementFoam;
 layout(rg16f,   binding = 2) uniform writeonly image2DArray uSlopeData;
+// Temporal semi-Lagrangian foam (ping-pong buffers): uPrevFoam is the
+// previous frame's field, sampled at the parcel-traced position; uCurrFoam
+// is this frame's write target. Cross-texel reads are safe because
+// prev/curr are DIFFERENT textures. RGBA16F: R = foam, G/B = the frame's
+// displacement in texels (needed next frame for the advection INCREMENT).
+layout(rgba16f, binding = 3) uniform readonly  image2DArray uPrevFoam;
+layout(rgba16f, binding = 4) uniform writeonly image2DArray uCurrFoam;
 
 uniform int   uSpectrumSize;
 uniform int   uCascade;
 uniform float uLambdaX;
 uniform float uLambdaZ;
+uniform float uPhysicalLength;   // L_c (m): meters -> texels for the advection
 
 // Phase 10 foam parameters (plan section 29) + frame time for the
 // frame-rate-independent decay.
@@ -58,6 +73,26 @@ float hash21(ivec2 p) {
     uint n = uint(p.x) * 374761393u + uint(p.y) * 668265263u;
     n = (n ^ (n >> 13)) * 1274126177u;
     return float((n ^ (n >> 16)) & 0xFFFFu) / 65535.0;
+}
+
+// Bilinear sample of the previous frame's foam with manual REPEAT wrap.
+// uvTexels = destination texel minus the parcel-trace offset (float texels,
+// can be negative or > N). The bitwise AND with (N-1) implements modulo N
+// for negative coordinates too (GLSL bitwise ops use two's complement).
+// imageLoad is used instead of texture() because implicit mip LOD is
+// undefined in compute shaders; the mask operand must be ivec2 (bitwise
+// operators require both operands to have the same type).
+const int kFoamTexels = 1024;   // FFT size — must be a power of two
+float samplePrevFoam(vec2 uvTexels, int layer) {
+    const vec2  base = floor(uvTexels);
+    const vec2  frac = uvTexels - base;
+    const ivec2 p0   = ivec2(base) & ivec2(kFoamTexels - 1);
+    const ivec2 p1   = (p0 + ivec2(1)) & ivec2(kFoamTexels - 1);
+    const float f00 = imageLoad(uPrevFoam, ivec3(p0, layer)).r;
+    const float f10 = imageLoad(uPrevFoam, ivec3(p1.x, p0.y, layer)).r;
+    const float f01 = imageLoad(uPrevFoam, ivec3(p0.x, p1.y, layer)).r;
+    const float f11 = imageLoad(uPrevFoam, ivec3(p1, layer)).r;
+    return mix(mix(f00, f10, frac.x), mix(f01, f11, frac.x), frac.y);
 }
 
 void main() {
@@ -98,9 +133,12 @@ void main() {
     // J < 1 = local compression (crest folding); foam is generated only from
     // compression, never from height (plan 29). With the Phase-batch-1 sign
     // fix, J < 1 at crests, so the foam lands on the crests. The previous
-    // frame's foam is read from the same texel (read-modify-write, no
-    // cross-thread hazard) and decays frame-rate-independently:
-    //   F' = F*exp(-decay*dt) + addRate*max(0, C - Cmin)
+    // frame's foam is ADVECTED (temporal semi-Lagrangian): the parcel map
+    // is x' = x + lambda*D(x), so the foam now at grid texel x arrived from
+    // x - lambda*D(x) (first-order backward Euler with the current-frame
+    // choppy displacement, already computed above as dx/dz). Then decay
+    // frame-rate-independently:
+    //   F' = F(x - lambda*D(x))*exp(-decay*dt) + addRate*dt*max(0, C - Cmin)
     const float J = (1.0 + uLambdaX * Dxx) * (1.0 + uLambdaZ * Dzz)
                   - uLambdaX * uLambdaZ * Dxz * Dxz;
     // Threshold with a per-texel hash jitter: foam edges become ragged and
@@ -111,10 +149,26 @@ void main() {
     // raw (thr-J) saturated instantly to 1.0 and only C3's deep folds ever
     // triggered (C2's J_min ~0.78 never reached the 0.5 threshold).
     const float compression = clamp((thr - J) / max(thr, 1e-4), 0.0, 1.0);
-    const float foamOld = imageLoad(uDisplacementFoam, ivec3(texel, uCascade)).a;
+    // Advected previous-frame foam. The offset must be the per-frame
+    // displacement INCREMENT d(t) - d(t-1) = velocity*dt, NOT the absolute
+    // displacement d(t): a water parcel moves only ~v*dt per frame (C3:
+    // ~0.5-2 texels) while |d| can reach 32 texels — advecting by |d|
+    // washed the foam field out every frame (flicker + nearly invisible).
+    // The previous frame's displacement (texels) is stored in the ping-pong
+    // buffer's G/B channels at the SAME texel (read before we store).
+    // The offset uses the cascade's OWN texel size L_c/N (cascade 0 texels
+    // are 2 m, cascade 3 texels are 3 cm).
+    const vec2 curD = vec2(dx, dz) * (float(uSpectrumSize) / max(uPhysicalLength, 1e-4));
+    const vec2 prevD = imageLoad(uPrevFoam, ivec3(texel, uCascade)).gb;
+    // Cap at 2 texels/frame: beyond that the bilinear sampling smears the
+    // sparse foam blobs (worst case C3 chop at high sea state).
+    const vec2 deltaTexels = clamp(curD - prevD, -2.0, 2.0);
+    const float foamOld = samplePrevFoam(vec2(texel) - deltaTexels, uCascade);
     // Crest height gate: only the upper part of the wave foams, so
     // whitecaps sit on the crests instead of covering the whole compressed
-    // band ("哪里都是泡沫"). smoothstep from 0 to gate*sigma.
+    // band ("哪里都是泡沫"). smoothstep from 0 to gate*sigma. This is the
+    // ONLY crest gate — the render-side re-gate was removed (it defeated
+    // the temporal decay and made foam breathe with the long swell).
     const float crestMask = smoothstep(0.0, uFoamCrestGate * max(uCascadeSigma, 1e-4), Dy);
     // FRAME-RATE-INDEPENDENT accumulation (self-audit P0-1): the growth term
     // must scale with dt — without it the steady state was ~addRate*C/
@@ -128,9 +182,14 @@ void main() {
                                * max(compression - uMinimumCompression, 0.0) * crestMask,
                              0.0, 1.0);
 
+    // Mirror copy of the foam in displacementFoam.a (free — same store) so
+    // the phase7Check NaN scan and any debug path keep working.
     imageStore(uDisplacementFoam, ivec3(texel, uCascade), vec4(dx, Dy, dz, foam));
     // AMD GLSL compiler (C1115) rejects a vec2 store on an rg16f
     // image2DArray; it resolves the type to the 2x16 variant and only
     // accepts the vec4 overload (extra channels are truncated by the format).
+    // G/B carry this frame's displacement (texels) so next frame can
+    // compute the advection increment d(t) - d(t-1).
+    imageStore(uCurrFoam, ivec3(texel, uCascade), vec4(foam, curD, 0.0));
     imageStore(uSlopeData, ivec3(texel, uCascade), vec4(sx, sz, 0.0, 0.0));
 }

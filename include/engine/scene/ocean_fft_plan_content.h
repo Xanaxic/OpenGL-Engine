@@ -67,6 +67,7 @@ public:
     // rebuild.
     void setOceanSimulationData(unsigned int displacementFoam,
                                 unsigned int slopeData,
+                                unsigned int foamData,
                                 const float cascadeLengths[4],
                                 const float displacementWeights[4],
                                 const float slopeWeights[4],
@@ -80,9 +81,6 @@ public:
 
     // Phase 8b: viewport height in pixels (screen-texel mip selection).
     void setViewportSize(int width, int height);
-
-    // Phase 10: total RMS height reference for the foam crest gate.
-    void setSigmaTotal(float sigmaTotal) { sigmaTotal_ = sigmaTotal; }
 
     // Direct draw call used by the scenario — bypasses ISceneContent routing.
     void renderOcean() const;
@@ -163,23 +161,21 @@ private:
     // Phase 8a/8c: FFT simulation textures injected per frame (see setter).
     unsigned int displacementFoamTex_ = 0;
     unsigned int slopeDataTex_        = 0;
+    // Phase 1: advected foam field (ping-pong current buffer, injected per
+    // frame like the other simulation textures).
+    unsigned int foamDataTex_         = 0;
     float cascadeLength_[4] = {2048.0f, 512.0f, 128.0f, 32.0f};  // L_c (m)
     float displacementWeight_[4] = {1.0f, 1.0f, 1.0f, 1.0f};     // plan 42
     float slopeWeight_[4]        = {1.0f, 1.0f, 1.0f, 1.0f};
     float foamWeight_[4]         = {0.0f, 0.5f, 1.0f, 0.6f};     // plan 29 (tuned)
-    // Phase 10 foam shaping: plan 31 bias (cluster threshold) and the
-    // advection amount (foam rides the waves). Bias 0.0: the normalized
-    // compression already grades weak->strong foam, and any bias ate the
-    // already-small steady values (diagnosed: steady foam ~0.1-0.4 per
-    // cascade after normalization/dt/decay changes). Clustering comes from
-    // the crest gate + the J distribution itself.
+    // Phase 10 foam shaping: plan 31 bias (cluster threshold). Bias 0.0: the
+    // normalized compression already grades weak->strong foam, and any bias
+    // ate the already-small steady values (diagnosed: steady foam ~0.1-0.4
+    // per cascade after normalization/dt/decay changes). Clustering comes
+    // from the crest gate + the J distribution itself. The foam is now
+    // advected in the field (simulation side) — the old render-side
+    // advection offset (uFoamAdvection) and crest gate are removed.
     float foamBias_      = 0.0f;
-    float foamAdvection_ = 0.4f;
-    // Total RMS height reference for the foam crest gate (synced per frame).
-    // Gate 0.25: 0.5 was too strict — it confined the (rich) short-wave
-    // foam to a narrow long-wave crest band, making foam nearly invisible.
-    float sigmaTotal_    = 1.0f;
-    float foamCrestGate_ = 0.25f;
     // Phase 8b: per-cascade distance fades (plan 35), defaults match the
     // simulation's tuned values until the scenario syncs them per frame.
     float dispFadeStart_[4]  = {4000.0f, 1500.0f, 500.0f, 100.0f};

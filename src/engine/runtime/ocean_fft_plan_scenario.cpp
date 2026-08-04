@@ -152,6 +152,7 @@ void OceanFftPlanScenario::onRender(engine::renderer::RenderContext& context) {
         }
         oceanContent_.setOceanSimulationData(oceanFft_.displacementFoamTexture(),
                                              oceanFft_.slopeDataTexture(),
+                                             oceanFft_.foamTexture(),
                                              lengths, dispWeights, slopeWeights,
                                              foamWeights);
         // Phase 8b/8d: distance fades (plan 35), uniformly scaled by the
@@ -165,8 +166,6 @@ void OceanFftPlanScenario::onRender(engine::renderer::RenderContext& context) {
         oceanContent_.setCascadeFades(dispFadeStart, dispFadeEnd,
                                       normFadeStart, normFadeEnd);
         oceanContent_.setViewportSize(width_, height_);
-        // Foam total-height crest gate reference (P1-4).
-        oceanContent_.setSigmaTotal(oceanFft_.sigmaTotal());
     }
 
     // --- Forward HDR pass (ocean mesh) ---

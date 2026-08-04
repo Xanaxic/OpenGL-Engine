@@ -351,7 +351,8 @@ void OceanFftPlanSimulation::update(float time, float deltaTime) {
     //   pack 8 spectra into fourierData -> 2D IFFT (reuses the Phase 4/5
     //   shader, result in fftWorkB_) -> assemble into displacementFoam and
     //   slopeData -> mipmaps (plan section 30).
-    if (packDisplaceProgram_ != 0 && assembleProgram_ != 0 && fftProgram_ != 0) {
+    if (packDisplaceProgram_ != 0 && assembleProgram_ != 0 && fftProgram_ != 0
+        && foamTex_[0] != 0 && foamTex_[1] != 0) {
         dispatchPackDisplacements();
         runFFT2D(fourierDataTex_, fftWorkB_, kFftSize, kLog2FftSize, kPackedSlices);
         dispatchAssembleMaps(deltaTime);
@@ -360,6 +361,13 @@ void OceanFftPlanSimulation::update(float time, float deltaTime) {
         glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
         glGenerateTextureMipmap(displacementFoamTex_);
         glGenerateTextureMipmap(slopeDataTex_);
+        // Flip the foam ping-pong pair, then build mips on the FRESHLY
+        // WRITTEN buffer only — the prev buffer is sampled at level 0 via
+        // imageLoad, so its stale mips are never read. The flip stays inside
+        // this guard: if assemble ever fails to compile, the index must not
+        // desync from the actual write target.
+        foamIndex_ ^= 1;
+        glGenerateTextureMipmap(foamTex_[foamIndex_]);
     }
 
     // Phase 7 acceptance: packing/assemble diagnostics (one-shot). Must run
@@ -584,6 +592,25 @@ void OceanFftPlanSimulation::createTextures() {
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
 
+    // --- foam ping-pong: two 1024x1024x4 RGBA16F arrays + mip chain --------
+    // The advected foam field (temporal semi-Lagrangian, assemble pass).
+    // R = foam, G/B = the frame's displacement in texels (next frame's
+    // advection increment). Sampled by the render with automatic mip
+    // selection; the assemble pass imageLoads level 0 only.
+    auto createFoamTex = [&](unsigned int& tex) {
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, tex);
+        glTexStorage3D(GL_TEXTURE_2D_ARRAY, mipLevels, GL_RGBA16F, size, size, kCascadeCount);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    };
+    createFoamTex(foamTex_[0]);
+    createFoamTex(foamTex_[1]);
+    foamIndex_ = 0;
+
     // --- debugData: 1024x1024x4 RGBA16F (plan 3.5) -------------------------
     glGenTextures(1, &debugDataTex_);
     glBindTexture(GL_TEXTURE_2D_ARRAY, debugDataTex_);
@@ -653,6 +680,16 @@ void OceanFftPlanSimulation::createTextures() {
         glBindTexture(GL_TEXTURE_2D_ARRAY, slopeDataTex_);
         glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, size, size, kCascadeCount,
                         GL_RG, GL_FLOAT, zerosRg.data());
+        // Mandatory zero-fill: glTexStorage3D leaves RGBA16F content
+        // undefined; NaN foam on frame 1 would poison the advection
+        // feedback loop. RGBA upload (zeros buffer) — the foam texture
+        // carries foam + displacement in texels.
+        glBindTexture(GL_TEXTURE_2D_ARRAY, foamTex_[0]);
+        glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, size, size, kCascadeCount,
+                        GL_RGBA, GL_FLOAT, zeros.data());
+        glBindTexture(GL_TEXTURE_2D_ARRAY, foamTex_[1]);
+        glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, size, size, kCascadeCount,
+                        GL_RGBA, GL_FLOAT, zeros.data());
         glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
     }
 
@@ -694,7 +731,8 @@ void OceanFftPlanSimulation::destroyTextures() {
     }
     const unsigned int textures[] = {
         initialSpectrumTex_, fourierDataTex_, animatedSpectrumTex_,
-        displacementFoamTex_, slopeDataTex_, debugDataTex_, fftWorkA_, fftWorkB_};
+        displacementFoamTex_, slopeDataTex_, debugDataTex_, fftWorkA_, fftWorkB_,
+        foamTex_[0], foamTex_[1]};
     for (const unsigned int tex : textures) {
         if (tex != 0) {
             glDeleteTextures(1, &tex);
@@ -708,6 +746,9 @@ void OceanFftPlanSimulation::destroyTextures() {
     debugDataTex_        = 0;
     fftWorkA_            = 0;
     fftWorkB_            = 0;
+    foamTex_[0]          = 0;
+    foamTex_[1]          = 0;
+    foamIndex_           = 0;
     for (unsigned int& tex : spectrumVisualTex_) {
         tex = 0;
     }
@@ -822,6 +863,8 @@ bool OceanFftPlanSimulation::checkResources() const {
     checkTexture("animatedSpectrum", animatedSpectrumTex_, kFftSize, kFftSize, kCascadeCount, GL_RGBA32F);
     checkTexture("displacementFoam", displacementFoamTex_, kFftSize, kFftSize, kCascadeCount, GL_RGBA16F);
     checkTexture("slopeData",       slopeDataTex_,       kFftSize, kFftSize, kCascadeCount, GL_RG16F);
+    checkTexture("foamA",           foamTex_[0],         kFftSize, kFftSize, kCascadeCount, GL_RGBA16F);
+    checkTexture("foamB",           foamTex_[1],         kFftSize, kFftSize, kCascadeCount, GL_RGBA16F);
     checkTexture("debugData",       debugDataTex_,       kFftSize, kFftSize, kCascadeCount, GL_RGBA16F);
 
     const GLenum err = glGetError();
@@ -1486,7 +1529,8 @@ void OceanFftPlanSimulation::dispatchPackDisplacements() {
 // a per-texel read-modify-write, so displacementFoam binds GL_READ_WRITE.
 void OceanFftPlanSimulation::dispatchAssembleMaps(float deltaTime) {
     if (assembleProgram_ == 0 || fftWorkB_ == 0
-        || displacementFoamTex_ == 0 || slopeDataTex_ == 0) {
+        || displacementFoamTex_ == 0 || slopeDataTex_ == 0
+        || foamTex_[0] == 0 || foamTex_[1] == 0) {
         return;
     }
     glUseProgram(assembleProgram_);
@@ -1503,9 +1547,16 @@ void OceanFftPlanSimulation::dispatchAssembleMaps(float deltaTime) {
     glBindImageTexture(0, fftWorkB_, 0, GL_TRUE, 0,
                        GL_READ_ONLY, GL_RGBA32F);
     glBindImageTexture(1, displacementFoamTex_, 0, GL_TRUE, 0,
-                       GL_READ_WRITE, GL_RGBA16F);
+                       GL_WRITE_ONLY, GL_RGBA16F);
     glBindImageTexture(2, slopeDataTex_, 0, GL_TRUE, 0,
                        GL_WRITE_ONLY, GL_RG16F);
+    // Phase 1: ping-pong foam — prev (read) and curr (write) are DIFFERENT
+    // textures, so the cross-texel advection reads are race-free. RGBA16F:
+    // R = foam, G/B = displacement in texels (next frame's increment).
+    glBindImageTexture(3, foamTex_[1 - foamIndex_], 0, GL_TRUE, 0,
+                       GL_READ_ONLY, GL_RGBA16F);
+    glBindImageTexture(4, foamTex_[foamIndex_], 0, GL_TRUE, 0,
+                       GL_WRITE_ONLY, GL_RGBA16F);
 
     const int groups = kFftSize / 8;
     for (int c = 0; c < kCascadeCount; ++c) {
@@ -1517,6 +1568,10 @@ void OceanFftPlanSimulation::dispatchAssembleMaps(float deltaTime) {
                     global_.lambdaZ * cascades_[c].lambdaZ);
         glUniform1f(glGetUniformLocation(assembleProgram_, "uCascadeSigma"),
                     cascadeSigma_[c]);
+        // Advection texel-size conversion: per-cascade (1 m is 0.5 C0 texels
+        // but 32 C3 texels), so this must sit inside the cascade loop.
+        glUniform1f(glGetUniformLocation(assembleProgram_, "uPhysicalLength"),
+                    cascades_[c].physicalLength);
         glDispatchCompute(groups, groups, 1);
     }
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
@@ -2116,6 +2171,7 @@ std::vector<std::string> OceanFftPlanSimulation::resourceReport() const {
     report.push_back("animatedSpectrum: 1024x1024x4 RGBA32F (Phase 6 H(k,t))");
     report.push_back("displacementFoam: 1024x1024x4 RGBA16F (+mips)");
     report.push_back("slopeData:      1024x1024x4 RG16F (+mips)");
+    report.push_back("foam:           1024x1024x4 RGBA16F x2 (ping-pong, +mips)");
     report.push_back("debugData:      1024x1024x4 RGBA16F");
     report.push_back("spectrumVisual: 1024x1024 RGBA8");
     report.push_back("fieldVisual:    1024x1024 RGBA8 x8 (Dx Dy Dz Sx Sz Dxx Dzz Dxz)");
