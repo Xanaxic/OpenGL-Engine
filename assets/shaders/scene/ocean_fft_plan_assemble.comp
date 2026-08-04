@@ -60,12 +60,26 @@ uniform float uDeltaTime;
 uniform float uJacobianThreshold;
 uniform float uMinimumCompression;
 uniform float uFoamAddRate;
-uniform float uFoamDecayRate;
+// Phase 3 P5: two-channel aging — fresh foam bursts (fast decay), aged foam
+// lingers gray (slow decay); foamAgingTransferRate moves fresh -> aged.
+uniform float uFoamFreshDecayRate;
+uniform float uFoamOldDecayRate;
+uniform float uFoamAgingTransferRate;
+// Phase 3 P6: 5-tap smoothing radius (texels) applied to the advected old
+// foam field (0 = off). Low-pass keeps the mean, so the steady state is
+// unchanged; it only smears per-texel jitter grain.
+uniform float uFoamSmoothRadius;
 // Phase 10 crest gate: foam is only allowed in the upper part of the wave
 // (Dy > ~gate*sigma), so whitecaps sit on the crests, not all over the
 // compressed bands. sigma is the cascade RMS height (CPU, throttled).
 uniform float uCascadeSigma;
 uniform float uFoamCrestGate;   // ~0.5
+// Phase 2 P1: animated threshold jitter. CPU sends the per-cascade scroll
+// offset (integer texels, time*dir*speed), so the hash field crawls along
+// the wave travel direction instead of being a frozen grid. Steps by whole
+// texels only when floor(simTime*speed) increments (~every 0.7 s at 1.5
+// texels/s); between steps the threshold field is frame-stable.
+uniform ivec2 uJitterScrollOffset;
 
 // Simple integer hash (no texture; plan 48 boundary: this only MODULATES
 // the existing Jacobian foam threshold, it does not generate foam).
@@ -78,21 +92,43 @@ float hash21(ivec2 p) {
 // Bilinear sample of the previous frame's foam with manual REPEAT wrap.
 // uvTexels = destination texel minus the parcel-trace offset (float texels,
 // can be negative or > N). The bitwise AND with (N-1) implements modulo N
-// for negative coordinates too (GLSL bitwise ops use two's complement).
+// for negative coordinates too (GLSL bitwise ops use two's complement);
+// the mask operand must be ivec2 and the mask value may be a runtime value
+// (N = uSpectrumSize must be a power of two).
 // imageLoad is used instead of texture() because implicit mip LOD is
-// undefined in compute shaders; the mask operand must be ivec2 (bitwise
-// operators require both operands to have the same type).
-const int kFoamTexels = 1024;   // FFT size — must be a power of two
-float samplePrevFoam(vec2 uvTexels, int layer) {
+// undefined in compute shaders.
+// Phase 3 P5: returns the full vec4 tap (R = fresh foam, G/B = displacement
+// in texels, A = aged foam) so one bilinear pass covers both foam channels.
+vec4 bilinearTap(vec2 uvTexels, int layer) {
     const vec2  base = floor(uvTexels);
     const vec2  frac = uvTexels - base;
-    const ivec2 p0   = ivec2(base) & ivec2(kFoamTexels - 1);
-    const ivec2 p1   = (p0 + ivec2(1)) & ivec2(kFoamTexels - 1);
-    const float f00 = imageLoad(uPrevFoam, ivec3(p0, layer)).r;
-    const float f10 = imageLoad(uPrevFoam, ivec3(p1.x, p0.y, layer)).r;
-    const float f01 = imageLoad(uPrevFoam, ivec3(p0.x, p1.y, layer)).r;
-    const float f11 = imageLoad(uPrevFoam, ivec3(p1, layer)).r;
+    const int   mask = uSpectrumSize - 1;
+    const ivec2 p0   = ivec2(base) & ivec2(mask);
+    const ivec2 p1   = (p0 + ivec2(1)) & ivec2(mask);
+    const vec4 f00 = imageLoad(uPrevFoam, ivec3(p0, layer));
+    const vec4 f10 = imageLoad(uPrevFoam, ivec3(p1.x, p0.y, layer));
+    const vec4 f01 = imageLoad(uPrevFoam, ivec3(p0.x, p1.y, layer));
+    const vec4 f11 = imageLoad(uPrevFoam, ivec3(p1, layer));
     return mix(mix(f00, f10, frac.x), mix(f01, f11, frac.x), frac.y);
+}
+
+// Advected previous-frame foam channels (x = fresh, y = aged), with the
+// Phase 3 P6 5-tap plus smoothing over the advected field (weights
+// 2/1/1/1/1 / 6: mean-preserving, so the steady state is unchanged; smears
+// the ~1-2 texel hash-jitter grain). Radius 0 disables the smoothing.
+// Keep the radius <= 3: a larger plus kernel skips the +/-1 taps and can
+// ring on high-frequency fields.
+vec2 samplePrevFoam(vec2 uvTexels, int layer) {
+    const vec4 c = bilinearTap(uvTexels, layer);
+    if (uFoamSmoothRadius <= 0.0) {
+        return c.ra;
+    }
+    const vec2 r = vec2(uFoamSmoothRadius);
+    return (c.ra * 2.0
+          + bilinearTap(uvTexels + vec2( r.x, 0.0), layer).ra
+          + bilinearTap(uvTexels + vec2(-r.x, 0.0), layer).ra
+          + bilinearTap(uvTexels + vec2(0.0,  r.y), layer).ra
+          + bilinearTap(uvTexels + vec2(0.0, -r.y), layer).ra) / 6.0;
 }
 
 void main() {
@@ -142,8 +178,10 @@ void main() {
     const float J = (1.0 + uLambdaX * Dxx) * (1.0 + uLambdaZ * Dzz)
                   - uLambdaX * uLambdaZ * Dxz * Dxz;
     // Threshold with a per-texel hash jitter: foam edges become ragged and
-    // the regular short-wave tiling pattern breaks up.
-    const float thr = uJacobianThreshold * (1.0 + 0.15 * (hash21(texel) - 0.5));
+    // the regular short-wave tiling pattern breaks up. Phase 2 P1: the
+    // jitter scrolls with the waves (uJitterScrollOffset) instead of being
+    // frozen in the grid — edges crawl instead of sitting as static sawtooth.
+    const float thr = uJacobianThreshold * (1.0 + 0.15 * (hash21(texel + uJitterScrollOffset) - 0.5));
     // NORMALIZED compression (self-audit P1-3): C = (thr-J)/thr in [0,1] so
     // mild compression yields weak foam and folds yield strong foam; the old
     // raw (thr-J) saturated instantly to 1.0 and only C3's deep folds ever
@@ -163,7 +201,7 @@ void main() {
     // Cap at 2 texels/frame: beyond that the bilinear sampling smears the
     // sparse foam blobs (worst case C3 chop at high sea state).
     const vec2 deltaTexels = clamp(curD - prevD, -2.0, 2.0);
-    const float foamOld = samplePrevFoam(vec2(texel) - deltaTexels, uCascade);
+    const vec2 foamOld = samplePrevFoam(vec2(texel) - deltaTexels, uCascade);
     // Crest height gate: only the upper part of the wave foams, so
     // whitecaps sit on the crests instead of covering the whole compressed
     // band ("哪里都是泡沫"). smoothstep from 0 to gate*sigma. This is the
@@ -177,19 +215,39 @@ void main() {
     // Frame-rate-independent accumulation: growth scales with dt, decay is
     // exponential. Steady state F* = addRate*C/decay = 2.0*C with the
     // current parameters, so compression 0.1-0.5 maps to visible foam.
-    const float foam = clamp(foamOld * exp(-uFoamDecayRate * max(uDeltaTime, 0.0))
-                             + uFoamAddRate * max(uDeltaTime, 0.0)
-                               * max(compression - uMinimumCompression, 0.0) * crestMask,
-                             0.0, 1.0);
+    // Phase 2 P2: soft threshold — a continuous ramp over [minComp,
+    // 1.5*minComp] kills the hard 0<->(C-Cmin) toggle that sparkled in the
+    // critical-compression band (and the all-surface faint haze at C~0);
+    // the guard keeps minComp=0 well-defined.
+    const float growth = uFoamAddRate * max(uDeltaTime, 0.0)
+                       * smoothstep(uMinimumCompression,
+                                    max(uMinimumCompression * 1.5, 1e-3),
+                                    compression)
+                       * crestMask;
+    // Phase 3 P5: two-channel aging. The fresh channel bursts (fast decay,
+    // half-life 0.17 s at 4.0), the aged channel lingers gray (half-life
+    // 0.69 s at 1.0) and is fed by the transfer term using THIS frame's
+    // fresh value F' — new foam starts aging immediately. Steady state
+    // (constant growth g): F* = g/dF, O* = g*t/(dF*dO), total T* = 2.25*C
+    // at dF=4, dO=1, t=0.5 (aged share 33%). Tuning traps: t must stay
+    // < dO (else O* > F*, gray dominates); a too-small dO only shows up
+    // after ~3/dO seconds of accumulated gray.
+    const float F = clamp(foamOld.x * exp(-uFoamFreshDecayRate * max(uDeltaTime, 0.0)) + growth,
+                          0.0, 1.0);
+    const float O = clamp(foamOld.y * exp(-uFoamOldDecayRate * max(uDeltaTime, 0.0))
+                        + F * uFoamAgingTransferRate * max(uDeltaTime, 0.0),
+                          0.0, 1.0);
 
-    // Mirror copy of the foam in displacementFoam.a (free — same store) so
-    // the phase7Check NaN scan and any debug path keep working.
-    imageStore(uDisplacementFoam, ivec3(texel, uCascade), vec4(dx, Dy, dz, foam));
+    // Mirror copy = TOTAL coverage (fresh + aged) in displacementFoam.a
+    // (free — same store) so the phase7Check NaN scan and any debug path
+    // keep working.
+    imageStore(uDisplacementFoam, ivec3(texel, uCascade),
+               vec4(dx, Dy, dz, clamp(F + O, 0.0, 1.0)));
     // AMD GLSL compiler (C1115) rejects a vec2 store on an rg16f
     // image2DArray; it resolves the type to the 2x16 variant and only
     // accepts the vec4 overload (extra channels are truncated by the format).
-    // G/B carry this frame's displacement (texels) so next frame can
-    // compute the advection increment d(t) - d(t-1).
-    imageStore(uCurrFoam, ivec3(texel, uCascade), vec4(foam, curD, 0.0));
+    // R = fresh foam, G/B = displacement in texels (next frame's advection
+    // increment), A = aged foam.
+    imageStore(uCurrFoam, ivec3(texel, uCascade), vec4(F, curD, O));
     imageStore(uSlopeData, ivec3(texel, uCascade), vec4(sx, sz, 0.0, 0.0));
 }

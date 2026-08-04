@@ -38,11 +38,24 @@ uniform float uTransmissionStrength;  // 1.0
 uniform float uFoamStrength;          // global foam intensity multiplier (>=1 amplifies)
 uniform vec3  uFoamColor;             // (0.65, 0.68, 0.65)
 uniform float uFoamRoughnessAdd;      // 0.4
+uniform float uFoamMipBias;           // Phase 2 P4: foam mip bias (~-1.0),
+                                      // keeps sparse far-field foam from
+                                      // averaging faint
+// Phase 3 P5: aged-foam tint scale — fresh whitecap color x this = gray
+// aged color (aged-foam albedo ~0.22 vs fresh ~0.5, spectrally flat).
+uniform float uFoamOldColorScale;     // ~0.55
+// Phase 3 P8: foam micro-normal grain (value noise, analytic gradient).
+// 0 = off. Only affects the foam's own diffuse term — N, Fresnel,
+// reflections and the sun glint stay untouched.
+uniform float uFoamNormalStrength;    // ~0.25
+uniform float uFoamNormalScale;       // ~3.0 (noise period ~0.33 m)
+uniform float uFoamNormalFadeStart;   // ~20 m
+uniform float uFoamNormalFadeEnd;     // ~80 m
 uniform float uMaxEnvironmentMip;     // reflection LOD range
 
 // Debug view selector (plan section 44): 0 = final, 1 = normal,
 // 2 = fresnel, 3 = specular, 4 = scatter, 5 = env reflection, 6 = foam,
-// 7 = LOD level (quadtree).
+// 7 = LOD level (quadtree), 8 = foam aged share (Phase 3 P5).
 uniform int uDebugMode;
 
 // Per-pixel FFT field (moved from the TES).
@@ -96,10 +109,12 @@ float debugWaveHeight(vec2 xz, out vec2 grad) {
 // render-side re-offset and no render-side crest gate (the spawn gate in
 // the assemble pass is the only one; a re-gate here defeated the temporal
 // decay and made foam breathe with the long swell).
-void fftField(vec2 worldXZ, out vec3 disp, out vec2 slope, out float foam) {
+void fftField(vec2 worldXZ, out vec3 disp, out vec2 slope,
+              out float foam, out float foamOld) {
     disp  = vec3(0.0);
     slope = vec2(0.0);
     foam  = 0.0;
+    foamOld = 0.0;
     // R7: effective eye distance, VERBATIM the vertex-shader expression so
     // geometry density, texture mip and cascade fades stay consistent.
     const vec2 dXZ = worldXZ - uCameraPos.xz;
@@ -140,11 +155,21 @@ void fftField(vec2 worldXZ, out vec3 disp, out vec2 slope, out float foam) {
         // foam lands ON the crest instead of lagging a full displacement
         // behind it. No fract (REPEAT + auto mip).
         const vec2 uvF = (worldXZ - dispCxz[c]) / max(uCascadeLength[c], 1e-4);
-        const float f  = texture(uFoamData, vec3(uvF, float(c))).r;
+        // Phase 2 P4: negative bias selects a finer-than-automatic mip so
+        // the sparse far-field foam does not dilute to a faint average.
+        // GLSL clamps negative LOD to level 0, so the near field is
+        // unaffected.
+        // Phase 3 P5: R = fresh foam, A = aged foam (same bilinear fetch).
+        const vec2 fc = texture(uFoamData, vec3(uvF, float(c)), uFoamMipBias).ra;
         const float aDisp = 1.0 - smoothstep(uDispFadeStart[c], uDispFadeEnd[c], dist);
-        foam += uFoamWeight[c] * aDisp * f;
+        foam    += uFoamWeight[c] * aDisp * fc.x;
+        foamOld += uFoamWeight[c] * aDisp * fc.y;
     }
+    // Total coverage keeps the old semantics (foamStrength / glint / mip
+    // bias chain unchanged); the aged share is computed from the raw
+    // (pre-bias) pair for the color grading.
     foam = clamp(foam - uFoamBias, 0.0, 1.0);
+    foamOld = clamp(foamOld - uFoamBias, 0.0, 1.0);
 }
 
 // Beckmann normal distribution (plan section 38).
@@ -168,19 +193,43 @@ float smithLambda(float x, float alpha) {
     return (1.0 - 1.259 * a + 0.396 * a * a) / max(denom, 1e-4);
 }
 
+// Phase 3 P8: foam micro-normal grain. Integer hash value noise with the
+// ANALYTIC gradient (4 hashes per octave, no central-difference overhead;
+// the smoothstep derivative du is exact).
+float foamHash(ivec2 p) {
+    uint n = uint(p.x) * 374761393u + uint(p.y) * 668265263u;
+    n = (n ^ (n >> 13)) * 1274126177u;
+    return float((n ^ (n >> 16)) & 0xFFFFu) / 65535.0;
+}
+float foamNoiseGrad(vec2 p, out vec2 grad) {
+    const vec2 i = floor(p);
+    const vec2 f = p - i;
+    const vec2 u = f * f * (3.0 - 2.0 * f);
+    const vec2 du = 6.0 * f * (1.0 - f);
+    const float h00 = foamHash(ivec2(i));
+    const float h10 = foamHash(ivec2(i) + ivec2(1, 0));
+    const float h01 = foamHash(ivec2(i) + ivec2(0, 1));
+    const float h11 = foamHash(ivec2(i) + ivec2(1, 1));
+    grad = vec2(mix(h10 - h00, h11 - h01, u.y) * du.x,
+                mix(h01 - h00, h11 - h10, u.x) * du.y);
+    return mix(mix(h00, h10, u.x), mix(h01, h11, u.x), u.y);
+}
+
 void main() {
     // --- Per-pixel surface (plan section 36): slope normals + foam ---
     vec3 N;
     float rawFoam;
+    float rawFoamOld;   // Phase 3 P5: aged channel, for the color grading
     if (uDebugWaves == 1) {
         vec2 grad;
         float h = debugWaveHeight(vWorldPos.xz, grad);
         N = normalize(vec3(-grad.x, 1.0, -grad.y));
         rawFoam = 0.0;
+        rawFoamOld = 0.0;
     } else {
         vec3 disp;
         vec2 slope;
-        fftField(vWorldPos.xz, disp, slope, rawFoam);
+        fftField(vWorldPos.xz, disp, slope, rawFoam, rawFoamOld);
         // N = normalize(-Sx, 1, -Sz); normalStrength applied once here.
         N = normalize(vec3(-slope.x, 1.0, -slope.y));
     }
@@ -202,11 +251,14 @@ void main() {
     const float foam = clamp(rawFoam * uFoamStrength, 0.0, 1.0);
     const float hdv = max(dot(H, V), 0.0);
     const float hdl = max(dot(H, L), 0.0);
-    const float alpha = max(uRoughness, 0.01);
+    // Phase 2 P3: foam adds roughness to BOTH the sun-glint NDF and the
+    // environment reflection LOD (Sea of Thieves-style: foam surfaces are
+    // diffuse, the glint broadens and the sky blurs over whitecaps).
+    const float alphaFoam = max(uRoughness + foam * uFoamRoughnessAdd, 0.01);
     const vec3 Nspec = normalize(vec3(N.x * uSpecNormalStrength, N.y,
                                       N.z * uSpecNormalStrength));
     const float ndhS = max(dot(Nspec, H), 0.0);
-    const float alphaSun = 0.015 + foam * 0.3;
+    const float alphaSun = 0.015 + foam * (0.3 + uFoamRoughnessAdd);
     const float Ds = beckmannD(ndhS, alphaSun);
     const float Gs = 1.0 / (1.0 + smithLambda(hdv, alphaSun)
                                 + smithLambda(hdl, alphaSun));
@@ -217,7 +269,7 @@ void main() {
 
     // --- Environment reflection (plan section 39) ---
     vec3 R = reflect(-V, N);
-    float lod = alpha * uMaxEnvironmentMip;
+    float lod = alphaFoam * uMaxEnvironmentMip;
     vec3 envColor = textureLod(uEnvironment, R, lod).rgb;
     vec3 reflection = F * envColor * uEnvironmentStrength;
 
@@ -241,7 +293,28 @@ void main() {
 
     // --- Foam blend (plan section 41) ---
     vec3 waterFinal = (1.0 - F) * scatter + specular + reflection;
-    vec3 foamLit = uFoamColor * (0.35 + 0.65 * (0.5 + 0.5 * ndl));
+    // Phase 3 P5: the aged share drives the fresh-bright -> aged-gray mix
+    // (fresh albedo ~0.5 vs aged ~0.22, both spectrally flat -> a gray tint
+    // derived by scaling the fresh color rather than a separate rgb).
+    const float agedRatio = rawFoamOld / max(rawFoam, 1e-4);
+    // Phase 3 P8: foam micro-normal grain — value noise, 2 octaves with
+    // analytic gradients, gated by foam and faded over 20-80 m (program
+    // noise shimmers far away). Only perturbs the foam's OWN diffuse term:
+    // N, Fresnel, reflections and the sun glint stay untouched. Division
+    // of labor with P3: P3 roughness = macro "foam is diffuse" (broadened
+    // glint + blurred sky LOD), P8 grain = micro luminance variation.
+    const float distF = length(vWorldPos.xz - uCameraPos.xz);
+    const float nearMask = 1.0 - smoothstep(uFoamNormalFadeStart, uFoamNormalFadeEnd, distF);
+    vec2 g1, g2;
+    const vec2 rot = vec2(-0.8372, 0.5472);   // cos/sin of ~147 deg, breaks axial lattice
+    foamNoiseGrad(vWorldPos.xz * uFoamNormalScale, g1);
+    foamNoiseGrad(vec2(dot(rot, vWorldPos.xz) * 2.1,
+                       dot(vec2(rot.y, -rot.x), vWorldPos.xz) * 2.1), g2);
+    const vec2 grain = (g1 * 0.55 + g2 * 0.45) * (foam * uFoamNormalStrength * nearMask);
+    const vec3 Nfoam = normalize(vec3(N.x + grain.x, N.y, N.z + grain.y));
+    const float ndlF = max(dot(Nfoam, L), 0.0);
+    vec3 foamLit = mix(uFoamColor, uFoamColor * uFoamOldColorScale, agedRatio)
+                 * (0.35 + 0.65 * (0.5 + 0.5 * ndlF));
     vec3 color = mix(waterFinal, foamLit, foam);
 
     // --- Distance fog / atmospheric perspective (research P0) ---
@@ -266,6 +339,10 @@ void main() {
         color = vec3(foam);
     } else if (uDebugMode == 7) {
         color = mix(vec3(0.2, 0.4, 1.0), vec3(1.0, 0.3, 0.2), vLodLevel / kMaxLodLevel);
+    } else if (uDebugMode == 8) {
+        // Phase 3 P5: aged share of the foam — steady state should read
+        // ~1/3 (gray); >50% means the aging balance is off (gray ocean).
+        color = vec3(agedRatio);
     }
 
     FragColor = vec4(color, 1.0);

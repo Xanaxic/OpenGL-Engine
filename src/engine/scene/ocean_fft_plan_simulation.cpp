@@ -225,6 +225,8 @@ void OceanFftPlanSimulation::initialize() {
     setSeaState(seaState_);
 
     initialized_ = true;
+    // Phase 3 P7b: cold-start prewarm (see update() for the anneal logic).
+    foamPrewarmRemaining_ = kFoamPrewarmTime;
     engine::core::Logger::info("OceanFftPlanSimulation: initialized (1024^2 x 4 cascades).");
 }
 
@@ -323,6 +325,9 @@ void OceanFftPlanSimulation::update(float time, float deltaTime) {
         createSSBOs();
         resourceDirty_ = false;
         spectrumDirty_ = true;
+        // Phase 3 P7b: the foam textures were zero-filled — boost the
+        // assemble deltaTime briefly so the fields reach steady state fast.
+        foamPrewarmRemaining_ = kFoamPrewarmTime;
     }
     if (spectrumDirty_) {
         uploadParams();
@@ -355,7 +360,19 @@ void OceanFftPlanSimulation::update(float time, float deltaTime) {
         && foamTex_[0] != 0 && foamTex_[1] != 0) {
         dispatchPackDisplacements();
         runFFT2D(fourierDataTex_, fftWorkB_, kFftSize, kLog2FftSize, kPackedSlices);
-        dispatchAssembleMaps(deltaTime);
+        // simTime = scaled absolute time: the same time base as the wave
+        // phase evolution, so the jitter crawls with the waves and freezes
+        // when timeScale is 0.
+        // Phase 3 P7b: prewarm boost 8x -> 1x linear anneal over one second
+        // after init/resource rebuild (timer only decreases, never retriggers).
+        float foamDt = deltaTime;
+        if (foamPrewarmRemaining_ > 0.0f) {
+            const float boost = 1.0f + 7.0f * (std::clamp)(
+                foamPrewarmRemaining_ / kFoamPrewarmTime, 0.0f, 1.0f);
+            foamDt = deltaTime * boost;
+            foamPrewarmRemaining_ -= deltaTime;
+        }
+        dispatchAssembleMaps(time * global_.timeScale, foamDt);
         // mipmap generation reads level 0 written by the image store; make
         // sure the write is visible before the driver performs the downsample.
         glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
@@ -1527,7 +1544,7 @@ void OceanFftPlanSimulation::dispatchPackDisplacements() {
 // slopeData (plan sections 23, 25-28) and evolve the dynamic foam (plan
 // 29). Called after runFFT2D(fourierData -> fftWorkB_). The foam channel is
 // a per-texel read-modify-write, so displacementFoam binds GL_READ_WRITE.
-void OceanFftPlanSimulation::dispatchAssembleMaps(float deltaTime) {
+void OceanFftPlanSimulation::dispatchAssembleMaps(float simTime, float deltaTime) {
     if (assembleProgram_ == 0 || fftWorkB_ == 0
         || displacementFoamTex_ == 0 || slopeDataTex_ == 0
         || foamTex_[0] == 0 || foamTex_[1] == 0) {
@@ -1541,7 +1558,11 @@ void OceanFftPlanSimulation::dispatchAssembleMaps(float deltaTime) {
     glUniform1f(glGetUniformLocation(assembleProgram_, "uJacobianThreshold"), foam_.jacobianThreshold);
     glUniform1f(glGetUniformLocation(assembleProgram_, "uMinimumCompression"), foam_.minimumCompression);
     glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamAddRate"), foam_.foamAddRate);
-    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamDecayRate"), foam_.foamDecayRate);
+    // Phase 3 P5: two-channel aging + P6 smoothing radius.
+    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamFreshDecayRate"), foam_.foamFreshDecayRate);
+    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamOldDecayRate"), foam_.foamOldDecayRate);
+    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamAgingTransferRate"), foam_.foamAgingTransferRate);
+    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamSmoothRadius"), foam_.foamSmoothRadius);
     glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamCrestGate"), foam_.foamCrestGate);
 
     glBindImageTexture(0, fftWorkB_, 0, GL_TRUE, 0,
@@ -1572,6 +1593,18 @@ void OceanFftPlanSimulation::dispatchAssembleMaps(float deltaTime) {
         // but 32 C3 texels), so this must sit inside the cascade loop.
         glUniform1f(glGetUniformLocation(assembleProgram_, "uPhysicalLength"),
                     cascades_[c].physicalLength);
+        // Phase 2 P1: animated hash jitter, scrolled along this cascade's
+        // primary wind direction (all primaries are 0.0 rad today = +X;
+        // follows automatically if a wind-direction control is ever added).
+        // Integer texel offsets step only when floor(simTime*speed)
+        // increments, so the threshold field is frame-stable between steps.
+        const float windAngle = spectra_[c * 2 + 0].windAngle;
+        const int jitterX = static_cast<int>(
+            std::floor(simTime * foam_.jitterScrollSpeed * std::cos(windAngle)));
+        const int jitterY = static_cast<int>(
+            std::floor(simTime * foam_.jitterScrollSpeed * std::sin(windAngle)));
+        glUniform2i(glGetUniformLocation(assembleProgram_, "uJitterScrollOffset"),
+                    jitterX, jitterY);
         glDispatchCompute(groups, groups, 1);
     }
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
@@ -1579,10 +1612,11 @@ void OceanFftPlanSimulation::dispatchAssembleMaps(float deltaTime) {
 }
 
 // Phase 7 acceptance diagnostics (plan section 45): each packed field must
-// be individually inspectable; the fields must be non-zero, free of NaN/Inf,
-// and the foam alpha must still be 0 (Phase 10 produces it). Also refreshes
-// fieldMax_ — the per-field peaks (cascade 0) used by the centered-gray
-// debug views. Reads are one-shot (startup), like the other acceptance tests.
+// be individually inspectable; the fields must be non-zero and free of
+// NaN/Inf. displacementFoam.a mirrors the TOTAL foam coverage (fresh + aged,
+// Phase 3 P5) — its NaN scan covers both channels. Also refreshes fieldMax_
+// — the per-field peaks (cascade 0) used by the centered-gray debug views.
+// Reads are one-shot (startup), like the other acceptance tests.
 void OceanFftPlanSimulation::runPhase7Check() {
     if (displacementFoamTex_ == 0 || slopeDataTex_ == 0 || fftWorkB_ == 0) {
         return;
@@ -2178,6 +2212,7 @@ std::vector<std::string> OceanFftPlanSimulation::resourceReport() const {
     report.push_back("SSBOs: params(8x32B) global cascade foam render");
     report.push_back(spectrumDirty_ ? "spectrumDirty: true" : "spectrumDirty: false");
     report.push_back(resourceDirty_ ? "resourceDirty: true" : "resourceDirty: false");
+    report.push_back("foamPrewarmRemaining: " + std::to_string(foamPrewarmRemaining_));
     return report;
 }
 

@@ -106,8 +106,25 @@ public:
     glm::vec3 bubbleColor     = glm::vec3(0.8f, 0.9f, 1.0f);
     glm::vec3 waterScatterColor = glm::vec3(0.02f, 0.35f, 0.45f);
     float foamStrength        = 1.0f;
-    glm::vec3 foamColor       = glm::vec3(0.65f, 0.68f, 0.65f);
+    // Phase 3 P9: brightened fresh-foam color (was 0.65 — whitecap albedo
+    // ~0.5 linear, games push brighter; aged tint = this * foamOldColorScale).
+    glm::vec3 foamColor       = glm::vec3(0.85f, 0.87f, 0.85f);
     float foamRoughnessAdd    = 0.4f;
+    // Phase 2 P4: foam mip bias (finer-than-automatic mip for the sparse
+    // foam field so distant foam doesn't dilute to a faint average).
+    // Negative LOD clamps to level 0 in GLSL, so the near field is
+    // unaffected. Clamped to [-2, 0] at upload.
+    float foamMipBias         = -1.0f;
+    // Phase 3 P5: aged-foam tint scale (fresh x 0.55 -> flat gray, aged
+    // albedo ~0.22). Drives the fresh-bright -> aged-gray mix by the
+    // aged share of the foam field.
+    float foamOldColorScale   = 0.55f;
+    // Phase 3 P8: foam micro-normal grain (value noise, analytic gradient).
+    // 0 = off. Only affects the foam's own diffuse term.
+    float foamNormalStrength  = 0.25f;
+    float foamNormalScale     = 3.0f;
+    float foamNormalFadeStart = 20.0f;
+    float foamNormalFadeEnd   = 80.0f;
     // Shading debug view (plan section 44): 0=final 1=normal 2=fresnel
     // 3=specular 4=scatter 5=env reflection 6=foam 7=LOD level
     int debugShadingMode = 0;

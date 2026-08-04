@@ -295,6 +295,16 @@ void OceanFftPlanContent::renderOcean() const {
     glUniform1f(glGetUniformLocation(program_, "uFoamStrength"),       foamStrength);
     glUniform3fv(glGetUniformLocation(program_, "uFoamColor"),    1, glm::value_ptr(foamColor));
     glUniform1f(glGetUniformLocation(program_, "uFoamRoughnessAdd"),   foamRoughnessAdd);
+    // Phase 2 P4: foam mip bias clamped to [-2, 0] — negative keeps the
+    // sparse far-field foam visible; positive would re-dilute it.
+    glUniform1f(glGetUniformLocation(program_, "uFoamMipBias"),
+                (std::clamp)(foamMipBias, -2.0f, 0.0f));
+    // Phase 3 P5: aged-tint scale; P8: foam micro-normal grain params.
+    glUniform1f(glGetUniformLocation(program_, "uFoamOldColorScale"), foamOldColorScale);
+    glUniform1f(glGetUniformLocation(program_, "uFoamNormalStrength"), foamNormalStrength);
+    glUniform1f(glGetUniformLocation(program_, "uFoamNormalScale"),    foamNormalScale);
+    glUniform1f(glGetUniformLocation(program_, "uFoamNormalFadeStart"), foamNormalFadeStart);
+    glUniform1f(glGetUniformLocation(program_, "uFoamNormalFadeEnd"),   foamNormalFadeEnd);
     glUniform1f(glGetUniformLocation(program_, "uMaxEnvironmentMip"),  maxEnvironmentMip_);
     glUniform1i(glGetUniformLocation(program_, "uDebugMode"),          debugShadingMode);
 

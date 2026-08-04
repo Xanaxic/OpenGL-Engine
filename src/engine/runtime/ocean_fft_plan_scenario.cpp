@@ -291,9 +291,18 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
     builder.addSliderFloat("transmission",     "Crest Transmission", oceanContent_.transmissionStrength, 0.0f, 5.0f);
     builder.addSliderFloat("wave_peak",        "Wave Peak Scatter", oceanContent_.wavePeakStrength,   0.0f, 4.0f);
     builder.addSliderFloat("foam_strength",    "Foam Strength",    oceanContent_.foamStrength,        0.0f, 2.0f);
+    // Phase 3 P5/P6/P8: aging balance, smoothing and micro-grain tuning.
+    // Aging traps: transfer must stay < old decay (else gray dominates);
+    // a too-small old decay only shows after ~3/oldDecay seconds of gray.
+    builder.addSliderFloat("foam_fresh_decay",    "Foam Fresh Decay",   oceanFft_.foamParams().foamFreshDecayRate, 2.0f, 10.0f);
+    builder.addSliderFloat("foam_old_decay",      "Foam Old Decay",     oceanFft_.foamParams().foamOldDecayRate, 0.3f, 3.0f);
+    builder.addSliderFloat("foam_aging_transfer", "Foam Aging Transfer", oceanFft_.foamParams().foamAgingTransferRate, 0.1f, 2.0f);
+    builder.addSliderFloat("foam_smooth",         "Foam Smooth (texels)", oceanFft_.foamParams().foamSmoothRadius, 0.0f, 3.0f);
+    builder.addSliderFloat("foam_old_tint",       "Foam Old Tint",     oceanContent_.foamOldColorScale, 0.2f, 1.0f);
+    builder.addSliderFloat("foam_grain",          "Foam Grain",        oceanContent_.foamNormalStrength, 0.0f, 1.0f);
     builder.addChoice(
         "shading_debug_mode", "Shading Debug", oceanContent_.debugShadingMode,
-        {"Final", "Normal", "Fresnel", "Specular", "Scatter", "Env Reflection", "Foam", "LOD Level"});
+        {"Final", "Normal", "Fresnel", "Specular", "Scatter", "Env Reflection", "Foam", "LOD Level", "Foam Aged"});
 
     builder.addSliderFloat("lod_distance_factor", "LOD Distance Factor",
                            oceanContent_.lodDistanceFactor, 2.0f, 32.0f);
@@ -368,6 +377,18 @@ void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& chang
         oceanContent_.wavePeakStrength = change.floatValue;
     } else if (change.id == "foam_strength") {
         oceanContent_.foamStrength = change.floatValue;
+    } else if (change.id == "foam_fresh_decay") {
+        oceanFft_.foamParams().foamFreshDecayRate = change.floatValue;
+    } else if (change.id == "foam_old_decay") {
+        oceanFft_.foamParams().foamOldDecayRate = change.floatValue;
+    } else if (change.id == "foam_aging_transfer") {
+        oceanFft_.foamParams().foamAgingTransferRate = change.floatValue;
+    } else if (change.id == "foam_smooth") {
+        oceanFft_.foamParams().foamSmoothRadius = change.floatValue;
+    } else if (change.id == "foam_old_tint") {
+        oceanContent_.foamOldColorScale = change.floatValue;
+    } else if (change.id == "foam_grain") {
+        oceanContent_.foamNormalStrength = change.floatValue;
     } else if (change.id == "shading_debug_mode") {
         oceanContent_.debugShadingMode = change.intValue;
     } else if (change.id == "lod_distance_factor") {

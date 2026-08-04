@@ -97,15 +97,39 @@ public:
         //     "det < 1" semantics of Crest; normalized C=(1-J) grades it.
         //   addRate 6.0: steady state F* = addRate*C/decay = 2.0*C.
         float jacobianThreshold  = 1.0f;
-        float minimumCompression = 0.0f;
+        // Phase 2 P2: floor suppression. 0.03 kills the faint all-surface
+        // haze (steady state F* = addRate*C/decay = 2*C, so C=0.03 -> 4%
+        // barely-visible foam everywhere); the soft-threshold top edge is
+        // 0.045, below C2's minimum crest compression ~0.08, so C2's weak
+        // foam survives. Keep <= 0.05 (C2 headroom).
+        float minimumCompression = 0.03f;
         float foamAddRate        = 6.0f;
-        float foamDecayRate      = 3.0f;
+        // Phase 3 P5 two-channel aging: fresh bursts (fast decay, half-life
+        // 0.17 s at 4.0) + aged gray lingering (half-life 0.69 s at 1.0).
+        // Steady total = addRate*C*(1/dF + t/(dF*dO)) = 2.25*C at the
+        // defaults (aged share 33%). Tuning traps: t < dO (else O* > F*),
+        // and a too-small dO only shows after ~3/dO s of accumulated gray.
+        float foamFreshDecayRate   = 4.0f;   // was foamDecayRate (3.0)
+        float foamOldDecayRate     = 1.0f;
+        float foamAgingTransferRate = 0.5f;
+        // Phase 3 P6: 5-tap smoothing radius (texels) over the advected old
+        // foam field, 0 = off. Mean-preserving low-pass: steady state
+        // unchanged, smears the ~1-2 texel hash-jitter grain.
+        float foamSmoothRadius     = 1.0f;
         // Crest height gate: foam only above ~gate*sigma (upper wave part).
         float foamCrestGate      = 0.5f;
-        float foamColorR         = 0.65f;
-        float foamColorG         = 0.68f;
-        float foamColorB         = 0.65f;
+        // Phase 3 P9: brightened fresh-foam color (whitecap albedo ~0.5 in
+        // linear, games typically push brighter); the aged tint is derived
+        // in the render content (foamOldColorScale, ~0.55 -> flat gray,
+        // matching the spectrally-flat aged-foam albedo ~0.22).
+        float foamColorR         = 0.85f;
+        float foamColorG         = 0.87f;
+        float foamColorB         = 0.85f;
         float foamRoughnessAdd   = 0.4f;
+        // Phase 2 P1: threshold-jitter scroll speed (texels/s). Far below
+        // the advection increment (~0.5-2 texels/frame = 30-120 texels/s)
+        // so foam edges crawl slower than the water. 1.0-3.0.
+        float jitterScrollSpeed  = 1.5f;
     };
 
     // ------------------------------------------------------------------
@@ -238,8 +262,10 @@ private:
     void dispatchPackDisplacements();
     // Phase 7/10: decode the IFFT output into displacementFoam + slopeData
     // (plan sections 23, 25-28) and evolve the dynamic foam (plan 29).
-    // deltaTime drives the frame-rate-independent foam decay.
-    void dispatchAssembleMaps(float deltaTime);
+    // deltaTime drives the frame-rate-independent foam decay; simTime
+    // (scaled absolute time) drives the animated threshold-jitter scroll
+    // (Phase 2 P1) — same time base as the wave phase evolution.
+    void dispatchAssembleMaps(float simTime, float deltaTime);
 
     // Phase 4/5: run the 2D inverse FFT over `layers` layers of src into dst.
     // size must be a power of two (8..1024); log2 = log2(size). Both passes
@@ -330,6 +356,13 @@ private:
     float seaState_ = 2.0f;
     // Throttle timer for the debug readback (see refreshSpectrumMaxAbs).
     float maxAbsReadTimer_ = 0.0f;
+    // Phase 3 P7b: foam prewarm timer. After initialize()/resource rebuild
+    // the foam textures are zero-filled; the assemble deltaTime is boosted
+    // 8x -> 1x over one second so the fields reach steady state in ~0.5 s
+    // instead of the 1-2 s cold start (dt scaling accelerates toward the
+    // SAME steady state — growth is linear, decay exponential in dt).
+    float foamPrewarmRemaining_ = 0.0f;
+    static constexpr float kFoamPrewarmTime = 1.0f;
 };
 
 }  // namespace engine::scene
