@@ -1,0 +1,83 @@
+#version 430 core
+
+// ---------------------------------------------------------------------------
+// Whitewater A - Surface velocity spectra (frequency-domain time derivative).
+//
+// Reads the time-evolved spectrum H(k,t) (animatedSpectrum, RG = complex,
+// one layer per cascade) and writes the velocity spectra into
+// velocitySpectrum using the same two-real-signals-per-complex packing as
+// ocean_fft_plan_packdisplace.comp:
+//
+//   velocitySpectrum layout per cascade (2 layers):
+//     layer c*2+0:  RG = packReal(Vx, Vz)
+//     layer c*2+1:  RG = packReal(Vy, 0)
+//
+// Surface velocity is the exact time derivative of the displacement:
+//   H(k,t) = H0(k) * e^{+i*omegaQ*t}   (update.comp)
+//   d/dt   ->  multiply by +i*omegaQ
+//   Vx = i*omegaQ*X,  X = i*(kx/k)*H  ->  Vx = -omegaQ*(kx/k)*H
+//   Vz = i*omegaQ*Z,  Z = i*(kz/k)*H  ->  Vz = -omegaQ*(kz/k)*H
+//   Vy = i*omegaQ*H
+//
+// CRITICAL: omegaQ must use the EXACT same quantization as update.comp
+// (round(omega/omega0)*omega0, omega0 = 2*PI/T_repeat), otherwise the
+// velocity phase disagrees with the displacement phase and particles would
+// drift off the wave surface. The dispersion formula is duplicated here
+// deliberately (same tanh clamp) to stay in sync with update.comp.
+// ---------------------------------------------------------------------------
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba32f, binding = 0) uniform readonly  image2DArray uAnimatedSpectrum;
+layout(rgba32f, binding = 1) uniform writeonly image2DArray uVelocitySpectrum;
+
+uniform int   uSpectrumSize;
+uniform int   uCascade;
+uniform float uPhysicalLength;   // L_c (m)
+uniform float uGravity;
+uniform float uWaterDepth;
+uniform float uRepeatTime;       // T_repeat (s); omega0 = 2*PI / T_repeat
+
+const float PI = 3.141592653589793;
+
+float dispersion(float kMag) {
+    return sqrt(uGravity * kMag * tanh(min(kMag * uWaterDepth, 20.0)));
+}
+
+void main() {
+    const ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    if (texel.x >= uSpectrumSize || texel.y >= uSpectrumSize) {
+        return;
+    }
+
+    const float halfN = float(uSpectrumSize) * 0.5;
+    const float deltaK = 2.0 * PI / uPhysicalLength;
+    const vec2 K = (vec2(texel) - vec2(halfN)) * deltaK;
+    const float kLength = length(K);
+
+    vec2 Vx = vec2(0.0), Vz = vec2(0.0), Vy = vec2(0.0);
+    if (kLength > 1e-6) {
+        const vec2 H = imageLoad(uAnimatedSpectrum, ivec3(texel, uCascade)).rg;
+
+        const float omega = dispersion(kLength);
+        const float omega0 = 2.0 * PI / max(uRepeatTime, 1e-6);
+        const float omegaQ = round(omega / omega0) * omega0;
+
+        const float invK = 1.0 / kLength;
+        const float cx = K.x * invK;
+        const float cz = K.y * invK;
+
+        // Vx = -omegaQ*(kx/k)*H, Vz = -omegaQ*(kz/k)*H, Vy = i*omegaQ*H.
+        Vx = vec2(-omegaQ * cx * H.x, -omegaQ * cx * H.y);
+        Vz = vec2(-omegaQ * cz * H.x, -omegaQ * cz * H.y);
+        Vy = vec2(-omegaQ * H.y,       omegaQ * H.x);
+    }
+
+    // Two-real-signals packing (packdisplace.comp section 17 convention):
+    //   packReal(A, B) = (A.real - B.imag, A.imag + B.real)
+    const vec2 rg0 = vec2(Vx.x - Vz.y, Vx.y + Vz.x);    // packReal(Vx, Vz)
+    const vec2 rg1 = vec2(Vy.x, Vy.y);                  // packReal(Vy, 0)
+
+    imageStore(uVelocitySpectrum, ivec3(texel, uCascade * 2 + 0), vec4(rg0, 0.0, 0.0));
+    imageStore(uVelocitySpectrum, ivec3(texel, uCascade * 2 + 1), vec4(rg1, 0.0, 0.0));
+}
