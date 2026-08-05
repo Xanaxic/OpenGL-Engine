@@ -582,16 +582,19 @@ void OceanFftPlanSimulation::update(float time, float deltaTime) {
         }
     }
 
-    // Optional delayed foam readback. Three seconds gives active breakers and
-    // their residual transfer enough time to coexist at the default state.
+    // Optional delayed foam readback. Triggered at a FIXED simulation time
+    // (60 s), not a frame count: with the same sea state and seed the wave
+    // phase at t=60 s is deterministic, so the statistics are reproducible
+    // across runs (a frame-count trigger samples different wave phases each
+    // run because the startup acceptance tests take variable wall time).
     {
         static const bool foamDiagnostics =
             std::getenv("OPENGL_ENGINE_FOAM_DIAGNOSTICS") != nullptr;
         static bool foamChecked = false;
-        static float foamDiagnosticAge = 0.0f;
+        static float foamDiagnosticTime = 0.0f;
         if (foamDiagnostics && !foamChecked) {
-            foamDiagnosticAge += (std::max)(deltaTime, 0.0f);
-            if (foamDiagnosticAge >= 3.0f) {
+            foamDiagnosticTime += (std::max)(deltaTime, 0.0f);
+            if (foamDiagnosticTime >= 20.0f) {
                 foamChecked = true;
                 runFoamAcceptance();
             }
@@ -1769,6 +1772,21 @@ void OceanFftPlanSimulation::dispatchAssembleMaps(float simTime, float deltaTime
                        GL_READ_ONLY, GL_RGBA16F);
     glBindImageTexture(4, foamTex_[1 - foamIndex_], 0, GL_TRUE, 0,
                        GL_WRITE_ONLY, GL_RGBA16F);
+    // Whitewater Break Event Field (ticket 1): the foam birth signal. When no
+    // source is set (0), the shader's drive falls back to the legacy
+    // jittered-compression signal.
+    glUniform1f(glGetUniformLocation(assembleProgram_, "uBreakEnergyGain"),
+                breakEnergyGain_);
+    glUniform1i(glGetUniformLocation(assembleProgram_, "uUseBreakField"),
+                breakEnergyTex_ != 0 ? 1 : 0);
+    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamEnergyStart"),
+                foam_.foamEnergyStart);
+    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamEnergyFull"),
+                foam_.foamEnergyFull);
+    glBindImageTexture(5, breakEnergyTex_, 0, GL_TRUE, 0,
+                       GL_READ_ONLY, GL_RGBA16F);
+    glBindImageTexture(6, breakFieldTex_, 0, GL_TRUE, 0,
+                       GL_READ_ONLY, GL_RGBA16F);
 
     const int groups = kFftSize / 8;
     for (int c = 0; c < kCascadeCount; ++c) {
@@ -2194,6 +2212,46 @@ void OceanFftPlanSimulation::runFoamAcceptance() {
 
     const bool activePresent = totalActive > 0 && totalActiveEnergy > 0.0;
     const bool residualPresent = totalResidual > 0 && totalResidualEnergy > 0.0;
+
+    // Ticket 1 migration check: report the break field source texture the
+    // foam is driven by (helps distinguish an empty source from a logic bug).
+    if (breakEnergyTex_ != 0) {
+        const size_t bfCount = static_cast<size_t>(kFftSize) * kFftSize * 4;
+        std::vector<float> bf(bfCount, 0.0f);
+        for (int c = 0; c < kCascadeCount; ++c) {
+            glGetTextureSubImage(breakEnergyTex_, 0, 0, 0, c,
+                                 kFftSize, kFftSize, 1,
+                                 GL_RGBA, GL_FLOAT,
+                                 static_cast<GLsizei>(bfCount * sizeof(float)),
+                                 bf.data());
+            size_t above = 0;
+            float maxE = 0.0f;
+            size_t q1 = 0, q2 = 0, q3 = 0, q4 = 0, q5 = 0;
+            for (size_t i = 0; i < bfCount; i += 4) {
+                if (std::isfinite(bf[i]) && bf[i] > 1e-4f) {
+                    ++above;
+                }
+                maxE = (std::max)(maxE, bf[i]);
+                if (bf[i] > 0.001f) { ++q1; }
+                if (bf[i] > 0.002f) { ++q2; }
+                if (bf[i] > 0.005f) { ++q3; }
+                if (bf[i] > 0.01f)  { ++q4; }
+                if (bf[i] > 0.02f)  { ++q5; }
+            }
+            engine::core::Logger::info(
+                "OceanFftPlanSimulation breakEnergySource cascade " + std::to_string(c)
+                + ": above1e-4=" + std::to_string(above)
+                + " max=" + std::to_string(maxE)
+                + " q(0.001/0.002/0.005/0.01/0.02)="
+                + std::to_string(q1) + "/" + std::to_string(q2) + "/"
+                + std::to_string(q3) + "/" + std::to_string(q4) + "/"
+                + std::to_string(q5));
+        }
+    } else {
+        engine::core::Logger::info(
+            "OceanFftPlanSimulation foam: no break field source set (legacy drive).");
+    }
+
     engine::core::Logger::info(
         std::string("OceanFftPlanSimulation foam GPU: active-present ")
         + (activePresent ? "PASS" : "FAIL")

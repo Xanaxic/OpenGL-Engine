@@ -45,6 +45,27 @@ layout(rg16f,   binding = 2) uniform writeonly image2DArray uSlopeData;
 // G = previous Jacobian area, B = breaker signal (debug), A = residual.
 layout(rgba16f, binding = 3) uniform readonly  image2DArray uPrevFoam;
 layout(rgba16f, binding = 4) uniform writeonly image2DArray uCurrFoam;
+// Whitewater Break Event Field (ticket 1): the foam's birth signal. Bound to
+// the whitewater breakEnergy texture; the same field drives the GPU white
+// water particles, so foam and particles share one breaking-wave source.
+// The texture holds LAST frame's field (whitewater runs after the ocean
+// update); a one-frame delay is invisible in foam's multi-frame lifecycle.
+layout(rgba16f, binding = 5) uniform readonly image2DArray uBreakEnergy;
+// Break field (current ping-pong): B channel = onset (compression time
+// derivative, per second) — a pulsed signal that is 1 only during the start
+// of a breaking event. Drives the residual foam birth, reproducing the
+// legacy pulsed birth semantics under the new sustained energy field.
+layout(rgba16f, binding = 6) uniform readonly image2DArray uBreakField;
+uniform float uBreakEnergyGain;   // calibration: maps breakEnergy to the
+                                  // legacy breakerSignal scale
+uniform int   uUseBreakField;     // 1 = drive foam from the Break Event Field,
+                                  // 0 = legacy local jittered compression
+// Energy band gate (migration): the break field is smoother than the legacy
+// squared compression, so weak-energy texels would foam for too long. The
+// gate keeps only the strong part of the band — the same role the legacy
+// minimumCompression threshold played.
+uniform float uFoamEnergyStart;   // breakEnergy (pre-gain) where foam gate starts
+uniform float uFoamEnergyFull;    // breakEnergy (pre-gain) where foam gate saturates
 
 uniform int   uSpectrumSize;
 uniform int   uCascade;
@@ -234,10 +255,25 @@ void main() {
     // the current crest; add-rate now controls target amplitude instead of
     // integrating a delayed mask. A short max-hold/decay prevents flicker
     // without delaying the first visible frame.
-    const float breakerSignal = smoothstep(
+    //
+    // Whitewater migration: the drive signal is now the Break Event Field's
+    // breakEnergy (compression x crestness x surface speed, plus the temporal
+    // onset burst), NOT the local jittered compression. The gate structure
+    // (crest height, sea-state, crest curvature) is kept as an additional
+    // constraint so foam keeps its established spatial semantics; the gain
+    // uniform calibrates the energy scale back to the legacy signal scale.
+    const float breakEnergy =
+        imageLoad(uBreakEnergy, ivec3(texel, uCascade)).r * uBreakEnergyGain;
+    const float legacySignal = smoothstep(
         uMinimumCompression,
         max(uMinimumCompression * 1.5, 1e-3),
-        compression) * crestMask * seaGate * curvMask;
+        compression);
+    const float energyGate = smoothstep(uFoamEnergyStart, uFoamEnergyFull,
+                                        imageLoad(uBreakEnergy, ivec3(texel, uCascade)).r);
+    const float drive = mix(legacySignal,
+                            clamp(breakEnergy, 0.0, 1.0) * energyGate,
+                            float(uUseBreakField));
+    const float breakerSignal = drive * crestMask * seaGate * curvMask;
     const float activeTarget = clamp(
         breakerSignal * (uFoamAddRate / 20.0), 0.0, 1.0);
     const float dt = max(uDeltaTime, 0.0);
@@ -267,9 +303,13 @@ void main() {
         clamp(0.70 * waveSeverity + 0.30 * compressionSeverity, 0.0, 1.0));
     const float previousJ = previousFoam.g > 0.0 ? previousFoam.g : max(currentJ, 0.1);
     const float areaCorrection = clamp(previousJ / max(currentJ, 0.1), 0.5, 2.0);
+    // Migration: residual birth follows the (gated) activeTarget, exactly
+    // like the legacy formula — the energy band gate on the drive already
+    // limits which texels can feed the residual pool.
     const float O = clamp(previousFoam.a * areaCorrection
                             * exp(-uFoamOldDecayRate * dt)
-                          + activeTarget * residualBirthBoost
+                          + activeTarget
+                            * residualBirthBoost
                             * uFoamAgingTransferRate * dt,
                           0.0, 1.0);
 

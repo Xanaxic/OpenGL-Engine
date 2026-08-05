@@ -157,11 +157,34 @@ class OceanFoamPipelineTests(unittest.TestCase):
 
         active_target = shader.index("const float activeTarget")
         residual_boost = shader.index("const float residualBirthBoost")
-        residual_update = shader.index("+ activeTarget * residualBirthBoost")
+        residual_update = shader.index("residualBirthBoost", residual_boost)
         self.assertLess(active_target, residual_boost)
         self.assertLess(residual_boost, residual_update)
         self.assertIn("0.70 * waveSeverity + 0.30 * compressionSeverity", shader)
         self.assertIn("1.0, 1.45,", shader)
+        # The residual birth term scales with the (break-field-driven)
+        # activeTarget and the aging transfer rate.
+        self.assertIn("* uFoamAgingTransferRate * dt", shader)
+        self.assertIn("activeTarget", shader[:residual_boost])
+
+    def test_foam_shares_the_break_event_field_source(self) -> None:
+        shader = ASSEMBLE_SHADER.read_text(encoding="utf-8")
+        simulation = SIMULATION_CPP.read_text(encoding="utf-8")
+        scenario = SCENARIO_CPP.read_text(encoding="utf-8")
+
+        # Foam and particles must be driven by the SAME Break Event Field:
+        # the assemble pass consumes the whitewater breakEnergy (active
+        # breaker birth) and breakField (onset / residual birth) textures.
+        self.assertIn("uniform readonly image2DArray uBreakEnergy", shader)
+        self.assertIn("uniform readonly image2DArray uBreakField", shader)
+        self.assertIn("uBreakEnergyGain", shader)
+        self.assertIn("uFoamEnergyStart", shader)
+        # The ocean simulation receives the whitewater textures and the
+        # scenario wires them up after whitewater initialization.
+        self.assertIn("void setBreakFieldSource(", SIMULATION_HEADER.read_text(encoding="utf-8"))
+        self.assertIn("breakEnergyTex_ != 0 ? 1 : 0", simulation)
+        self.assertIn("whitewater_.breakEnergyTexture()", scenario)
+        self.assertIn("whitewater_.breakFieldTexture()", scenario)
 
 
 if __name__ == "__main__":
