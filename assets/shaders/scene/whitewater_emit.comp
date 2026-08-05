@@ -1,0 +1,233 @@
+#version 430 core
+
+// ---------------------------------------------------------------------------
+// Whitewater E - Particle emission (full spawn logic).
+//
+// One thread per event-state texel (all cascades flattened); each thread
+// evaluates `uCandidatesPerCell` blue-noise candidates INSIDE the state
+// cell (never at texel centers — that would grid-align the particles) and
+// spawns with a frame-rate-independent probability.
+//
+// Spawn rules (whitewater plan ticket 1, sections 2-6):
+//   * candidate UV  = cellUV + hash(cellID, eventGeneration, k) * texelSpan
+//   * probability   = 1 - exp(-spawnRate * breakEnergy * dt)  (frame-rate
+//                     independent; the older "random < k*energy" form is NOT
+//                     frame-rate independent)
+//   * particle type by energy/wind weights:
+//       mist  = breakEnergy * windStrength
+//       spray = breakEnergy * (1 - 0.4*windStrength)
+//       spume = compression * crestness
+//   * initial velocity INHERITS the FFT surface velocity, plus normal /
+//     tangential / cone turbulence impulses scaled by breakEnergy.
+//
+// Counters layout (uint[8]):
+//   0 = aliveCur  1 = aliveNext  2 = deadTop  3 = sprayEmitted
+//   4 = spumeEmitted  5 = mistEmitted  6 = activeEvents
+//   7 = drawInstanceCount (mirror, written by drawargs)
+// ---------------------------------------------------------------------------
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Particle layout MUST match the C++ mirror exactly (56 bytes). vec4 fields
+// are used instead of vec3 because std430 aligns vec3 to 16 bytes, which
+// would silently pad the struct differently than the CPU-side packing.
+struct Particle {
+    vec4  position;    // xyz = world position, w = pad
+    vec4  velocity;    // xyz = world velocity (m/s), w = pad
+    float life;        // remaining lifetime (s)
+    float maxLife;     // initial lifetime (s)
+    uint  type;        // 0=spray 1=spume 2=mist
+    uint  seed;        // hash seed
+    float size;        // billboard half-size (m)
+    float _pad;
+};
+
+layout(rgba16f, binding = 0) uniform readonly image2DArray uState;
+// Persistent fields sampled at the candidate's rest UV (GL_REPEAT tiling).
+layout(binding = 1) uniform sampler2DArray uDisplacement;   // Dx,Dy,Dz
+layout(binding = 2) uniform sampler2DArray uSlopeData;      // Sx,Sz
+layout(binding = 3) uniform sampler2DArray uVelocity;       // Vx,Vy,Vz
+layout(binding = 4) uniform sampler2DArray uBreakEnergy;    // R = breakEnergy
+layout(binding = 5) uniform sampler2DArray uBreakField;     // R=comp G=crest
+layout(std430, binding = 6) buffer DeadStack  { uint deadIds[]; };
+layout(std430, binding = 7) buffer AliveOut   { uint aliveIds[]; };
+layout(std430, binding = 8) buffer Particles  { Particle particles[]; };
+layout(std430, binding = 9) buffer Counters   { uint counters[]; };
+
+uniform uint   uMaxParticles;
+uniform uint   uStateSize;
+uniform uint   uStateCells;     // uStateSize * uStateSize (per cascade)
+uniform uint   uCascadeCount;   // 4
+uniform float  uDeltaTime;
+uniform float  uCascadeLengths[4];
+uniform float  uSpawnRate;
+uniform int    uCandidatesPerCell;
+uniform float  uConeAngle;
+uniform float  uNormalImpulseMin;
+uniform float  uNormalImpulseMax;
+uniform float  uTangentImpulseMin;
+uniform float  uTangentImpulseMax;
+uniform float  uTurbulenceImpulse;
+uniform float  uWindSpeed;
+uniform float  uWindDirection;   // radians
+uniform float  uSprayLifeMin, uSprayLifeMax;
+uniform float  uSpumeLifeMin, uSpumeLifeMax;
+uniform float  uMistLifeMin, uMistLifeMax;
+uniform float  uSpraySize, uSpumeSize, uMistSize;
+
+const float PI = 3.141592653589793;
+
+uint hashUint(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float rand01(uint state) {
+    return float(hashUint(state)) / 4294967296.0;
+}
+
+// Random direction inside a cone around `axis` (half-angle uConeAngle).
+vec3 coneDir(vec3 axis, float r1, float r2, float r3) {
+    vec3 helper = abs(axis.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tangent = normalize(cross(axis, helper));
+    vec3 bitangent = cross(axis, tangent);
+    const float cosA = cos(uConeAngle);
+    const float sinA = sin(uConeAngle);
+    const float theta = r1 * 2.0 * PI;
+    const float rad = sqrt(r2);
+    return normalize(axis * cosA
+                     + (tangent * cos(theta) + bitangent * sin(theta)) * sinA * rad);
+}
+
+void main() {
+    const uint thread = gl_GlobalInvocationID.x;
+    if (thread >= uStateCells * uCascadeCount) {
+        return;
+    }
+    const uint cascade = thread / uStateCells;
+    const uint cell = thread % uStateCells;
+    const ivec2 cellCoord = ivec2(int(cell % uStateSize), int(cell / uStateSize));
+    const float cascadeLength = uCascadeLengths[cascade];
+
+    const vec4 state = imageLoad(uState, ivec3(cellCoord, int(cascade)));
+    const float isActive = state.a;
+    if (isActive < 0.5) {
+        return;
+    }
+
+    // Event generation for the candidate jitter: derived from the cell index
+    // and the event age so the pattern crawls as the event evolves (and
+    // differs per event), while staying stable within a frame.
+    const uint generation = uint(state.g * 4.0) + 1u;
+    const uint baseSeed = thread * 0x9E3779B9u + generation * 0x85EBCA6Bu;
+
+    // Cell UV center in patch space [0,1); candidate offset spans one cell.
+    const vec2 cellUV = (vec2(cellCoord) + vec2(0.5)) / float(uStateSize);
+    const float texelSpan = 1.0 / float(uStateSize);
+
+    for (int k = 0; k < uCandidatesPerCell; ++k) {
+        const uint seedK = baseSeed + uint(k) * 0x27D4EB2Fu;
+        // Blue-noise-style offset within the cell (stable in world space).
+        const vec2 offset = vec2(rand01(seedK + 1u), rand01(seedK + 2u)) - vec2(0.5);
+        const vec2 candidateUV = cellUV + offset * texelSpan;
+
+        const vec3 disp = texture(uDisplacement, vec3(candidateUV, float(cascade))).rgb;
+        const vec2 slope = texture(uSlopeData, vec3(candidateUV, float(cascade))).rg;
+        const vec3 surfV = texture(uVelocity, vec3(candidateUV, float(cascade))).rgb;
+        const float energy =
+            texture(uBreakEnergy, vec3(candidateUV, float(cascade))).r;
+        const vec2 breakCrest =
+            texture(uBreakField, vec3(candidateUV, float(cascade))).rg;  // comp, crest
+
+        // Frame-rate-independent spawn probability.
+        const float spawnP = 1.0 - exp(-uSpawnRate * energy * max(uDeltaTime, 0.0));
+        if (rand01(seedK + 3u) >= spawnP) {
+            continue;
+        }
+
+        // Type weights (spume uses compression x crestness; mist needs wind).
+        const float windStrength = smoothstep(0.0, 20.0, uWindSpeed);
+        const float mistW = energy * windStrength;
+        const float sprayW = energy * max(1.0 - 0.4 * windStrength, 0.0);
+        const float spumeW = breakCrest.x * breakCrest.y;
+        const float totalW = mistW + sprayW + spumeW + 1e-6;
+        const float rType = rand01(seedK + 4u);
+        uint type;
+        float lifeMin, lifeMax, size;
+        if (rType < mistW / totalW) {
+            type = 2u; lifeMin = uMistLifeMin; lifeMax = uMistLifeMax; size = uMistSize;
+        } else if (rType < (mistW + sprayW) / totalW) {
+            type = 0u; lifeMin = uSprayLifeMin; lifeMax = uSprayLifeMax; size = uSpraySize;
+        } else {
+            type = 1u; lifeMin = uSpumeLifeMin; lifeMax = uSpumeLifeMax; size = uSpumeSize;
+        }
+
+        // World position = rest + choppy displacement.
+        const vec2 restXZ = candidateUV * cascadeLength;
+        const vec3 pos = vec3(restXZ.x + disp.x, disp.y, restXZ.y + disp.z);
+
+        // Initial velocity inherits the FFT surface velocity (analytic time
+        // derivative of the displacement), then gains impulses scaled by the
+        // break energy.
+        const vec3 normal = normalize(vec3(-slope.x, 1.0, -slope.y));
+        const vec3 horizFlow = vec3(surfV.x, 0.0, surfV.z);
+        const vec3 fallbackWind = vec3(cos(uWindDirection), 0.0, sin(uWindDirection));
+        const vec3 flowDir = length(horizFlow) > 1e-3
+                                 ? normalize(horizFlow)
+                                 : fallbackWind;
+        const float normalImpulse = mix(uNormalImpulseMin, uNormalImpulseMax, energy);
+        const float tangentImpulse = mix(uTangentImpulseMin, uTangentImpulseMax, energy);
+        const vec3 cone = coneDir(normal, rand01(seedK + 5u), rand01(seedK + 6u),
+                                  rand01(seedK + 7u));
+        const vec3 velocity =
+            surfV
+            + normal * normalImpulse
+            + flowDir * tangentImpulse
+            + cone * uTurbulenceImpulse;
+
+        // Pop a slot from the dead stack: decrement the stack pointer, then
+        // read the slot stored there. (The push side in whitewater_update
+        // writes deadIds[top] after incrementing, so the stack is symmetric.)
+        // If the stack was empty (top wrapped past kMaxParticles), roll the
+        // decrement back — otherwise the pointer wraps and corrupts the pool
+        // invariant under heavy spawn load.
+        const uint top = atomicAdd(counters[2], 0xFFFFFFFFu) - 1u;
+        if (top >= uMaxParticles) {
+            atomicAdd(counters[2], 1u);   // undo the failed pop
+            continue;                     // stack exhausted
+        }
+        const uint slot = deadIds[top];
+
+        // Reserve an alive-list slot BEFORE writing the particle. If the
+        // pool is full (aliveNext reaches the cap), roll the popped slot
+        // back onto the dead stack so the counters never overflow.
+        const uint aliveIdx = atomicAdd(counters[1], 1u);
+        if (aliveIdx >= uMaxParticles) {
+            atomicAdd(counters[1], 0xFFFFFFFFu);   // undo the reservation
+            const uint pushTop = atomicAdd(counters[2], 1u);
+            if (pushTop < uMaxParticles) {
+                deadIds[pushTop] = slot;
+            }
+            continue;
+        }
+        aliveIds[aliveIdx] = slot;
+        Particle p;
+        p.position = vec4(pos, 0.0);
+        p.velocity = vec4(velocity, 0.0);
+        p.life = mix(lifeMin, lifeMax, rand01(seedK + 8u));
+        p.maxLife = p.life;
+        p.type = type;
+        p.seed = seedK;
+        p.size = size;
+        particles[slot] = p;
+        if (type == 0u) { atomicAdd(counters[3], 1u); }
+        else if (type == 1u) { atomicAdd(counters[4], 1u); }
+        else { atomicAdd(counters[5], 1u); }
+    }
+    atomicAdd(counters[6], 1u);   // active events this frame
+}
+
