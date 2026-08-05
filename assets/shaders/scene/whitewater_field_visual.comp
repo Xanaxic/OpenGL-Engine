@@ -1,0 +1,38 @@
+#version 430 core
+
+// ---------------------------------------------------------------------------
+// Whitewater B - Generic break-field debug visualization.
+//
+// Converts one channel of a break-field/state texture into an RGBA8 2D
+// view (ImGui-compatible). Gray scale: 0 = black, uScale = white. The
+// uChannel selector picks which component to display:
+//   0 = R (compression / filtered energy)
+//   1 = G (crestness / event age)
+//   2 = B (onset / cooldown)
+//   3 = A (sustained energy / active state)
+// ---------------------------------------------------------------------------
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, binding = 0) uniform readonly image2DArray uField;
+layout(rgba8,   binding = 1) uniform writeonly image2D     uOut;
+
+uniform int   uSize;        // field texture resolution (1024 or 256)
+uniform int   uCascade;
+uniform int   uChannel;     // 0..3
+uniform float uScale;       // value that maps to full white
+
+void main() {
+    const ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    if (texel.x >= uSize || texel.y >= uSize) {
+        return;
+    }
+
+    const vec4 f = imageLoad(uField, ivec3(texel, uCascade));
+    const float v = uChannel == 0 ? f.r
+                  : uChannel == 1 ? f.g
+                  : uChannel == 2 ? f.b
+                                  : f.a;
+    const float g = clamp(v / max(uScale, 1e-6), 0.0, 1.0);
+    imageStore(uOut, texel, vec4(vec3(g), 1.0));
+}
