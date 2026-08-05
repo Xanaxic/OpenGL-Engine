@@ -10,6 +10,7 @@
 #include "engine/scene/ocean_fft_plan_content.h"
 #include "engine/scene/ocean_fft_plan_simulation.h"
 #include "engine/scene/ocean_surface_query.h"
+#include "engine/scene/whitewater_simulation.h"
 #include "engine/runtime/scenario.h"
 
 namespace engine::asset {
@@ -52,6 +53,7 @@ private:
     engine::scene::OceanFftPlanContent   oceanContent_;
     engine::scene::OceanSurfaceQuery     surfaceQuery_;
     engine::scene::OceanBoat             boat_;
+    engine::scene::OceanWhitewaterSimulation whitewater_;
     engine::renderer::EnvironmentRenderer environmentRenderer_;
     engine::renderer::SunRenderer        sunRenderer_;
     engine::renderer::HdrSceneBuffer     hdrSceneBuffer_;
@@ -81,6 +83,10 @@ private:
     float swellDirDeg_     = 40.0f;
     float swellGamma_      = 7.0f;
     float swellWavelength_ = 300.0f;
+    // Whitewater particle debug render flags (ticket F/G).
+    bool  showParticleLines_       = false;
+    bool  showParticleDebugColors_ = true;
+    float particleLineScale_       = 0.5f;
 };
 
 }  // namespace engine::runtime

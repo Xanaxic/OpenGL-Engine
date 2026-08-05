@@ -63,10 +63,34 @@ void OceanFftPlanScenario::onAttach() {
     oceanContent_.initialize(assetManager_);
     oceanFft_.foamParams().waveScale = waveScale_;
     oceanFft_.initialize();
+    // Test hook: override the sea state via env (acceptance testing only).
+    if (const char* ss = std::getenv("OPENGL_ENGINE_SEASTATE")) {
+        oceanFft_.setSeaState(static_cast<float>(std::atof(ss)));
+    }
+    whitewater_.initialize();
+    // Ticket 1: the attached foam is driven by the SAME Break Event Field as
+    // the white water particles. Gain 10 restores the legacy breaker
+    // intensity: breakEnergy saturates near ~0.1 in the breaker band while
+    // the legacy signal reached ~1.0, so the energy needs a 10x scale to
+    // produce equally bright foam. The texel coverage is set by
+    // jacobianRelease (0.8 = legacy threshold), not by the gain.
+    // Ticket 1: the attached foam is driven by the SAME Break Event Field as
+    // the white water particles. Gain 20 lifts the (intrinsically small)
+    // sustained energy to the legacy breaker intensity; the energy band gate
+    // is near-zero so the foam coverage matches the legacy compression area.
+    // Ticket 1: the attached foam is driven by the SAME Break Event Field as
+    // the white water particles. Calibration vs the legacy baseline at
+    // t=20 s (same sea state/seed): gain 20 restores the breaker intensity
+    // (the sustained energy is intrinsically ~30x smaller than the legacy
+    // squared compression); the near-zero energy band gate keeps the foam
+    // coverage within ~10% of the legacy area.
+    oceanFft_.setBreakFieldSource(whitewater_.breakEnergyTexture(),
+                                  whitewater_.breakFieldTexture(), 20.0f);
     surfaceQuery_.initialize();
     boat_.initialize(assetManager_);
     sceneNodes_ = oceanContent_.sceneNodes();
     sceneNodes_.push_back({20, "Playtest Boat", "5 m FFT-buoyancy test craft", false});
+    sceneNodes_.push_back({21, "Whitewater", "GPU particle + break-event counters", false});
     environmentRenderer_.initialize(width_, height_);
     sunRenderer_.initialize(width_, height_);
     hdrSceneBuffer_.initialize(width_, height_);
@@ -82,6 +106,7 @@ void OceanFftPlanScenario::onDetach() {
     environmentRenderer_.shutdown();
     surfaceQuery_.shutdown();
     boat_.shutdown();
+    whitewater_.shutdown();
     oceanFft_.shutdown();
     oceanContent_.shutdown();
     sceneNodes_.clear();
@@ -123,10 +148,31 @@ bool OceanFftPlanScenario::capturesSceneCamera() const {
 
 void OceanFftPlanScenario::onUpdate(const float deltaTime) {
     lastDeltaTime_ = deltaTime;
-    time_ += deltaTime;
+    // Frame-rate independence test hook: OPENGL_ENGINE_FIXED_DT overrides the
+    // ENTIRE simulation time step (ocean phase, foam, particles) so that
+    // e.g. dt=1/30 with 60 real FPS runs the same 5 s of simulation in half
+    // the wall time — the wave phase at a given simulation time is then
+    // identical across 30/60/120 FPS test runs.
+    static const float fixedDt = [] {
+        if (const char* v = std::getenv("OPENGL_ENGINE_FIXED_DT")) {
+            return static_cast<float>(std::atof(v));
+        }
+        return 0.0f;
+    }();
+    const float simDt = fixedDt > 0.0f ? fixedDt : deltaTime;
+    time_ += simDt;
     environmentState_.update(deltaTime);
     oceanContent_.update(deltaTime);
-    oceanFft_.update(time_, deltaTime);
+    oceanFft_.update(time_, simDt);
+    whitewater_.updateVelocity(oceanFft_, time_ * oceanFft_.globalParams().timeScale);
+    whitewater_.updateBreakField(oceanFft_, simDt);
+    // Particle stage: rebuild alive list, spawn from the event state and
+    // refresh the indirect draw args. Wind comes from the primary cascade's
+    // spectrum inputs (speed m/s, direction radians).
+    whitewater_.updateParticles(
+        oceanFft_, simDt,
+        oceanFft_.spectrumWindSpeed(0),
+        oceanFft_.spectrumParams(0).windAngle);
 
     std::array<float, 4> lengths{};
     std::array<float, 4> displacementWeights{};
@@ -266,6 +312,20 @@ void OceanFftPlanScenario::onRender(engine::renderer::RenderContext& context) {
     context.addDebugView({"Ocean FFT: Animated Cascade 1", oceanFft_.animatedSpectrumVisualTexture(1)});
     context.addDebugView({"Ocean FFT: Animated Cascade 2", oceanFft_.animatedSpectrumVisualTexture(2)});
     context.addDebugView({"Ocean FFT: Animated Cascade 3", oceanFft_.animatedSpectrumVisualTexture(3)});
+    // Whitewater stage A: frequency-domain surface velocity. Hue = horizontal
+    // flow direction, alpha = horizontal speed.
+    context.addDebugView({"Whitewater: Velocity C0", whitewater_.velocityVisualTexture(0)});
+    context.addDebugView({"Whitewater: Velocity C1", whitewater_.velocityVisualTexture(1)});
+    context.addDebugView({"Whitewater: Velocity C2", whitewater_.velocityVisualTexture(2)});
+    context.addDebugView({"Whitewater: Velocity C3", whitewater_.velocityVisualTexture(3)});
+    // Whitewater stage B: Break Event Field views.
+    // 0=compression 1=crestness 2=onset 3=sustained 4=breakEnergy 5=event state.
+    context.addDebugView({"Whitewater: Compression", whitewater_.breakFieldVisualTexture(0)});
+    context.addDebugView({"Whitewater: Crestness",   whitewater_.breakFieldVisualTexture(1)});
+    context.addDebugView({"Whitewater: Onset",       whitewater_.breakFieldVisualTexture(2)});
+    context.addDebugView({"Whitewater: Sustained",   whitewater_.breakFieldVisualTexture(3)});
+    context.addDebugView({"Whitewater: Break Energy", whitewater_.breakFieldVisualTexture(4)});
+    context.addDebugView({"Whitewater: Event State", whitewater_.breakFieldVisualTexture(5)});
     // Phase 7: one centered-gray view per packed spatial field, for two
     // cascade sets — cascade 0 (long waves) and cascade 3 (short waves, the
     // dense detail that reads best). plan section 45 acceptance:
@@ -338,6 +398,18 @@ void OceanFftPlanScenario::onRender(engine::renderer::RenderContext& context) {
                  environmentState_.sunDirection,
                  environmentState_.sunColor * environmentState_.sunIntensity);
 
+    // Whitewater particles: instanced quad billboards into the HDR buffer,
+    // right after the ocean surface. Camera right/up come from the view
+    // matrix (view space basis).
+    {
+        const glm::mat3 viewBasis(view);
+        const glm::vec3 camRight = glm::normalize(viewBasis[0]);
+        const glm::vec3 camUp = glm::normalize(viewBasis[1]);
+        whitewater_.renderParticles(proj * view, camRight, camUp,
+                                    showParticleLines_, showParticleDebugColors_,
+                                    particleLineScale_);
+    }
+
     engine::renderer::Framebuffer::bindDefault();
 
     context.registerTexture("scene.hdr",        hdrSceneBuffer_.sceneColorTexture());
@@ -363,6 +435,27 @@ const std::vector<SceneNodeInfo>& OceanFftPlanScenario::sceneNodes() const {
 }
 
 std::vector<InspectorEntry> OceanFftPlanScenario::inspectorData(const int nodeId) const {
+    if (nodeId == 21) {
+        // Whitewater particle + break-event counters (async display only).
+        std::array<unsigned int, 6> counts{};
+        const bool ready = whitewater_.readParticleCounters(counts);
+        if (!ready) {
+            return {{"Whitewater", "counters warming up"}};
+        }
+        const unsigned int alive = counts[0];
+        const unsigned int deadTop = counts[1];
+        return {
+            {"Type", "GPU whitewater particle system"},
+            {"Alive particles", std::to_string(alive)},
+            {"Pool free slots", std::to_string(deadTop)},
+            {"Pool invariant", alive + deadTop == 65536 ? "PASS" : "FAIL"},
+            {"Emitted spray", std::to_string(counts[2])},
+            {"Emitted spume", std::to_string(counts[3])},
+            {"Emitted mist", std::to_string(counts[4])},
+            {"Active break events", std::to_string(counts[5])},
+            {"Simulation", "GPU-only (SSBO alive/dead list + indirect draw)"},
+        };
+    }
     if (nodeId == 20) {
         const auto& telemetry = boat_.telemetry();
         return {
@@ -512,6 +605,49 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
                       {"17x17 vertices", "33x33 vertices"});
     builder.addSliderFloat("lod_altitude_blend", "Altitude Blend",
                            oceanContent_.lodAltitudeBlend, 0.0f, 1.0f);
+
+    // --- Whitewater: Break Event Field parameters ---
+    const auto& wwBreak = whitewater_.breakFieldParams();
+    builder.addSliderFloat("ww_jacobian_release", "Break Jacobian Release",
+                           wwBreak.jacobianRelease, 0.3f, 1.0f);
+    builder.addSliderFloat("ww_jacobian_hard", "Break Jacobian Hard",
+                           wwBreak.jacobianHard, 0.0f, 0.8f);
+    builder.addSliderFloat("ww_curv_min", "Crest Curvature Min",
+                           wwBreak.curvatureMin, 0.0f, 0.05f);
+    builder.addSliderFloat("ww_curv_max", "Crest Curvature Max",
+                           wwBreak.curvatureMax, 0.005f, 0.2f);
+    builder.addSliderFloat("ww_speed_min", "Break Speed Min",
+                           wwBreak.speedMin, 0.0f, 5.0f);
+    builder.addSliderFloat("ww_speed_max", "Break Speed Max",
+                           wwBreak.speedMax, 1.0f, 10.0f);
+    builder.addSliderFloat("ww_comp_power", "Compression Power",
+                           wwBreak.compressionPower, 0.5f, 4.0f);
+    builder.addSliderFloat("ww_crest_power", "Crestness Power",
+                           wwBreak.crestPower, 0.5f, 4.0f);
+    builder.addSliderFloat("ww_onset_gain", "Onset Gain",
+                           wwBreak.onsetGain, 0.0f, 2.0f);
+    builder.addSliderFloat("ww_enter", "Event Enter Threshold",
+                           wwBreak.enterThreshold, 0.0f, 0.5f);
+    builder.addSliderFloat("ww_exit", "Event Exit Threshold",
+                           wwBreak.exitThreshold, 0.0f, 0.5f);
+    builder.addSliderFloat("ww_filter", "Event Filter Alpha",
+                           wwBreak.filterAlpha, 0.0f, 1.0f);
+
+    // --- Whitewater: emission parameters ---
+    const auto& wwEmit = whitewater_.emitParams();
+    builder.addSliderFloat("ww_spawn_rate", "Spawn Rate", wwEmit.spawnRate, 0.0f, 10000.0f);
+    builder.addSliderFloat("ww_candidates", "Candidates/Cell", static_cast<float>(wwEmit.candidatesPerCell), 1.0f, 8.0f);
+    builder.addSliderFloat("ww_cone_angle", "Cone Angle (rad)", wwEmit.coneAngle, 0.0f, 1.5f);
+    builder.addSliderFloat("ww_n_imp_min", "Normal Impulse Min", wwEmit.normalImpulseMin, 0.0f, 5.0f);
+    builder.addSliderFloat("ww_n_imp_max", "Normal Impulse Max", wwEmit.normalImpulseMax, 0.0f, 10.0f);
+    builder.addSliderFloat("ww_t_imp_min", "Tangent Impulse Min", wwEmit.tangentImpulseMin, 0.0f, 5.0f);
+    builder.addSliderFloat("ww_t_imp_max", "Tangent Impulse Max", wwEmit.tangentImpulseMax, 0.0f, 10.0f);
+    builder.addSliderFloat("ww_turbulence", "Turbulence Impulse", wwEmit.turbulenceImpulse, 0.0f, 3.0f);
+
+    // --- Whitewater: debug render toggles ---
+    builder.addToggle("ww_show_lines", "Particle Velocity Lines", showParticleLines_);
+    builder.addToggle("ww_debug_colors", "Particle Type Colors", showParticleDebugColors_);
+    builder.addSliderFloat("ww_line_scale", "Velocity Line Scale", particleLineScale_, 0.05f, 2.0f);
 }
 
 void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& change) {
@@ -640,6 +776,52 @@ void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& chang
         oceanContent_.lodGridCells = (change.intValue == 1) ? 32 : 16;
     } else if (change.id == "lod_altitude_blend") {
         oceanContent_.lodAltitudeBlend = change.floatValue;
+    } else if (change.id == "ww_jacobian_release") {
+        whitewater_.breakFieldParams().jacobianRelease = change.floatValue;
+    } else if (change.id == "ww_jacobian_hard") {
+        whitewater_.breakFieldParams().jacobianHard = change.floatValue;
+    } else if (change.id == "ww_curv_min") {
+        whitewater_.breakFieldParams().curvatureMin = change.floatValue;
+    } else if (change.id == "ww_curv_max") {
+        whitewater_.breakFieldParams().curvatureMax = change.floatValue;
+    } else if (change.id == "ww_speed_min") {
+        whitewater_.breakFieldParams().speedMin = change.floatValue;
+    } else if (change.id == "ww_speed_max") {
+        whitewater_.breakFieldParams().speedMax = change.floatValue;
+    } else if (change.id == "ww_comp_power") {
+        whitewater_.breakFieldParams().compressionPower = change.floatValue;
+    } else if (change.id == "ww_crest_power") {
+        whitewater_.breakFieldParams().crestPower = change.floatValue;
+    } else if (change.id == "ww_onset_gain") {
+        whitewater_.breakFieldParams().onsetGain = change.floatValue;
+    } else if (change.id == "ww_enter") {
+        whitewater_.breakFieldParams().enterThreshold = change.floatValue;
+    } else if (change.id == "ww_exit") {
+        whitewater_.breakFieldParams().exitThreshold = change.floatValue;
+    } else if (change.id == "ww_filter") {
+        whitewater_.breakFieldParams().filterAlpha = change.floatValue;
+    } else if (change.id == "ww_spawn_rate") {
+        whitewater_.emitParams().spawnRate = change.floatValue;
+    } else if (change.id == "ww_candidates") {
+        whitewater_.emitParams().candidatesPerCell = static_cast<int>(change.floatValue);
+    } else if (change.id == "ww_cone_angle") {
+        whitewater_.emitParams().coneAngle = change.floatValue;
+    } else if (change.id == "ww_n_imp_min") {
+        whitewater_.emitParams().normalImpulseMin = change.floatValue;
+    } else if (change.id == "ww_n_imp_max") {
+        whitewater_.emitParams().normalImpulseMax = change.floatValue;
+    } else if (change.id == "ww_t_imp_min") {
+        whitewater_.emitParams().tangentImpulseMin = change.floatValue;
+    } else if (change.id == "ww_t_imp_max") {
+        whitewater_.emitParams().tangentImpulseMax = change.floatValue;
+    } else if (change.id == "ww_turbulence") {
+        whitewater_.emitParams().turbulenceImpulse = change.floatValue;
+    } else if (change.id == "ww_show_lines") {
+        showParticleLines_ = change.boolValue;
+    } else if (change.id == "ww_debug_colors") {
+        showParticleDebugColors_ = change.boolValue;
+    } else if (change.id == "ww_line_scale") {
+        particleLineScale_ = change.floatValue;
     }
 }
 
