@@ -142,6 +142,12 @@ public:
         // Threshold-jitter scroll speed (texels/s), used only to vary which
         // sections of a physically valid crest become active breakers.
         float jitterScrollSpeed  = 1.5f;
+        // Break Event Field migration: energy band gate on the foam's birth
+        // signal. Near-zero: the sustained energy is small everywhere
+        // (comp x crest x speed product), so an aggressive gate would kill
+        // the foam entirely. The gate only trims the extreme weak tail.
+        float foamEnergyStart = 0.0001f;
+        float foamEnergyFull  = 0.001f;
     };
 
     // ------------------------------------------------------------------
@@ -183,10 +189,14 @@ public:
     // GL object handles (registered into render context debug views).
     unsigned int initialSpectrumTexture()  const { return initialSpectrumTex_; }
     unsigned int fourierDataTexture()      const { return fourierDataTex_; }
+    unsigned int animatedSpectrumTexture() const { return animatedSpectrumTex_; }
     unsigned int displacementFoamTexture() const { return displacementFoamTex_; }
     unsigned int slopeDataTexture()        const { return slopeDataTex_; }
     // Current foam ping-pong buffer (flipped after each assemble pass).
     unsigned int foamTexture() const { return foamTex_[foamIndex_]; }
+    // The other ping-pong buffer: the previous frame's material foam field
+    // (its G channel holds the previous Jacobian area).
+    unsigned int previousFoamTexture() const { return foamTex_[1 - foamIndex_]; }
     unsigned int debugDataTexture()        const { return debugDataTex_; }
     // One per-cascade visualization (RGBA8 2D) so each level can be inspected.
     unsigned int spectrumVisualTexture(int cascade) const {
@@ -233,6 +243,24 @@ public:
     void markResourceDirty() { resourceDirty_ = true; }
     bool spectrumDirty() const { return spectrumDirty_; }
     bool resourceDirty() const { return resourceDirty_; }
+    bool initialized() const { return initialized_; }
+
+    // Whitewater Break Event Field source (ticket 1): the attached foam's
+    // birth signal comes from the SAME break field that drives the GPU white
+    // water particles. energyTexture = breakEnergyTex_ (R = break energy,
+    // drives the active breaker); fieldTexture = current breakFieldTex_
+    // ping-pong (B = onset, drives the residual birth pulse). Pass 0 for
+    // both to fall back to the legacy local compression drive. The gain
+    // calibrates the energy scale onto the legacy breakerSignal scale.
+    void setBreakFieldSource(unsigned int energyTexture, unsigned int fieldTexture,
+                             float gain) {
+        breakEnergyTex_ = energyTexture;
+        breakFieldTex_ = fieldTexture;
+        breakEnergyGain_ = gain;
+    }
+    unsigned int breakEnergySourceTexture() const { return breakEnergyTex_; }
+    unsigned int breakFieldSourceTexture() const { return breakFieldTex_; }
+    float breakEnergyGain() const { return breakEnergyGain_; }
 
     // Sea State 0-10 (Beaufort-like storminess). Maps level -> shared
     // wind/fetch (U = 10+1.5*s m/s, F = (300+60*s) km) and re-derives the
@@ -341,6 +369,11 @@ private:
     unsigned int cascadeSSBO_ = 0;           // cascade params (4 * 40 bytes)
     unsigned int foamSSBO_   = 0;            // foam params
     unsigned int renderSSBO_ = 0;            // render params
+
+    // Whitewater break field source (may be 0 -> legacy local drive).
+    unsigned int breakEnergyTex_ = 0;
+    unsigned int breakFieldTex_  = 0;
+    float breakEnergyGain_ = 1.0f;
 
     unsigned int visualProgram_ = 0;         // debug visualization compute
     unsigned int spectrumProgram_ = 0;       // Pass A: initial JONSWAP spectrum
