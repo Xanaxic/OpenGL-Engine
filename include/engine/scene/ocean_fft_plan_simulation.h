@@ -88,65 +88,59 @@ public:
     struct FoamParams {
         // Self-audit tuning: the growth term now scales with dt (frame-rate
         // independent) and the compression is normalized to [0,1].
-        //   threshold 0.8 + normalized C: mild compression (C2, J~0.78)
-        //     yields weak foam, deep folds (C3) strong foam — multi-cascade
-        //     foam instead of C3-only tiles.
+        //   threshold 0.8 (RAISED 0.55 -> 0.8, Metis direction fix):
+        //     compression = (thr - J)/thr for J < thr, so a HIGHER
+        //     threshold lets WEAK compression birth foam too — counter-
+        //     intuitive but formula-correct. With 0.8: C3's deep folds
+        //     (J ~0.6-0.7) give strong foam, C2's mild compression
+        //     (J ~0.7-0.78) weak foam — multi-cascade foam instead of
+        //     C3-only crest-tip tiles.
         //   decay 3.0/s: half-life 0.23 s, fast enough to follow the short-
         //     wave rhythm ("burst -> fade" instead of static accumulation).
-        //   threshold 1.0: J < 1 (any compression) produces foam — the
-        //     "det < 1" semantics of Crest; normalized C=(1-J) grades it.
-        //   addRate 6.0: steady state F* = addRate*C/decay = 2.0*C.
-        // Foam-band width (user-approved): the J<1 compression zone spans
-        // the wave's whole front half (crest front to top), so thresholding
-        // at 0.85 left a multi-metre band that hid the crest. 0.55 keeps
-        // only the deep-compression breaking core (J < ~0.5, a narrow band
-        // at the crest tip; C1's tiny J swings ~0.03 never reach it, so
-        // long-swell foam slabs disappear by construction).
-        float jacobianThreshold  = 0.55f;
-        // Phase 2 P2: floor suppression. 0.05 (was 0.03) — the soft
-        // threshold band [0.05, 0.075] additionally narrows the band and
-        // kills the faint all-surface haze; below C2's deep crest
-        // compression ~0.2, so crest foam survives.
-        float minimumCompression = 0.05f;
-        float foamAddRate        = 6.0f;
-        // Phase 3 P5 two-channel aging: fresh bursts (fast decay, half-life
-        // 0.17 s at 4.0) + aged gray lingering (half-life 0.35 s at 2.0).
-        // Steady total = addRate*C*(1/dF + t/(dF*dO)) = 2.0*C at the
-        // defaults (aged share 20%). dO raised to 2.0 (was 1.0): the tail
-        // only ~1 s / 3-5 m, so foam hugs the crest instead of smearing
-        // several metres behind it and hiding the crest shape.
+        //   addRate 20.0: steady state F* = addRate*C/decay = 6.67*C —
+        //     linearly raises T* so the steeper C1/C2 lambdas (kLambdaBase)
+        //     actually produce visible foam; C3's saturation is compensated
+        //     by its foamWeight 0.6 (kFoamWeights).
+        // Foam-band width: C0/C1 never compress — their J swings ~0.03
+        // (lambda*sigma*k, k too small) stay below ANY threshold, so
+        // long-swell foam slabs disappear by construction regardless of
+        // the threshold value.
+        float jacobianThreshold  = 0.8f;
+        // Squared-compression floor. 0.03 admits more of the breaker shoulder;
+        // the signed curvature and positive-height gates still reject the
+        // broad compressed face and all troughs.
+        float minimumCompression = 0.03f;
+        float foamAddRate        = 20.0f;
+        // Two-stage lifecycle: the active breaker is born immediately and
+        // decays quickly; residual foam persists on the material surface,
+        // stretches with its Jacobian area and decays over a few seconds.
         float foamFreshDecayRate   = 4.0f;   // was foamDecayRate (3.0)
-        float foamOldDecayRate     = 2.0f;
-        float foamAgingTransferRate = 0.5f;
-        // Phase 3 P6: 5-tap smoothing radius (texels) over the advected old
-        // foam field, 0 = off. Mean-preserving low-pass: steady state
-        // unchanged, smears the ~1-2 texel hash-jitter grain.
-        float foamSmoothRadius     = 1.0f;
-        // Crest-curvature gate (user-approved): birth is gated by the
-        // slope second difference NORMALIZED by the local slope magnitude
-        // (curvature/slope — dimensionless, ~sea-state independent; an
-        // absolute curvature gate killed C2 entirely, since curvature
-        // scales with amplitude*wavenumber^2: C2 ~0.02 vs C3 ~0.8).
-        // Gate [0.02, 0.1]: a C2 crest ~0.07 (partial, peaks at the tip),
-        // C3 ~0.5+ (open), C1 <0.03 (long swell stays foam-free).
-        float foamCurvStart        = 0.02f;
-        float foamCurvFull         = 0.1f;
-        // Crest height gate: foam only above ~gate*sigma. 0.4 (was 0.3):
-        // the vertical band stays narrow (the horizontal width is set by
-        // the curvature gate) while restoring a bit of the non-crest foam
-        // that the 0.3 gate had removed.
-        float foamCrestGate      = 0.4f;
-        // Phase 3 P9: brightened fresh-foam color (whitecap albedo ~0.5 in
-        // linear, games typically push brighter); the aged tint is derived
-        // in the render content (foamOldColorScale, ~0.55 -> flat gray,
-        // matching the spectrally-flat aged-foam albedo ~0.22).
-        float foamColorR         = 0.85f;
-        float foamColorG         = 0.87f;
-        float foamColorB         = 0.85f;
+        float foamOldDecayRate     = 0.37f;
+        float foamAgingTransferRate = 0.85f;
+        // Render-time Wave Scale mirrored by the scenario. Foam uses a
+        // square-root response so enlarged rolling crests widen the breaker
+        // band without tripling the effective choppy Jacobian at scale 3.
+        float waveScale             = 1.0f;
+        // Crest-curvature gate: signed negative height Laplacian in 1/m,
+        // reconstructed from centered derivatives of the stored Sx/Sz
+        // gradients. The physical texel-size divisor keeps the thresholds
+        // stable across cascades; clamping the sign rejects troughs.
+        float foamCurvStart        = 0.005f;
+        float foamCurvFull         = 0.075f;
+        // Crest height gate: foam only above ~gate*sigma. 0.18 widens the
+        // vertical band down the rolling crest shoulder: crestMask =
+        // smoothstep(0, gate*sigma, Dy), so a lower gate admits foam
+        // lower on the wave face — the horizontal width stays set by
+        // the curvature gate.
+        float foamCrestGate        = 0.18f;
+        // Approximate linear whitecap reflectance; brightening is supplied
+        // by scene illumination rather than an emissive-looking base color.
+        float foamColorR         = 0.42f;
+        float foamColorG         = 0.44f;
+        float foamColorB         = 0.43f;
         float foamRoughnessAdd   = 0.4f;
-        // Phase 2 P1: threshold-jitter scroll speed (texels/s). Far below
-        // the advection increment (~0.5-2 texels/frame = 30-120 texels/s)
-        // so foam edges crawl slower than the water. 1.0-3.0.
+        // Threshold-jitter scroll speed (texels/s), used only to vary which
+        // sections of a physically valid crest become active breakers.
         float jitterScrollSpeed  = 1.5f;
     };
 
@@ -321,6 +315,9 @@ private:
     // energy-weighted mean wavelength per cascade — non-empty bands, clearly
     // distinct scales, no overlap/duplication, peaks inside their bands.
     void runPhase8Acceptance();
+    // Optional GPU readback enabled by OPENGL_ENGINE_FOAM_DIAGNOSTICS=1.
+    // Confirms both lifecycle channels contain finite data after warm-up.
+    void runFoamAcceptance();
 
     // GL resources (plan section 3)
     unsigned int initialSpectrumTex_  = 0;   // 1024x1024x4 RGBA32F
@@ -328,12 +325,11 @@ private:
     unsigned int animatedSpectrumTex_ = 0;   // 1024x1024x4 RGBA32F (Phase 6: H(k,t))
     unsigned int displacementFoamTex_ = 0;   // 1024x1024x4 RGBA16F
     unsigned int slopeDataTex_        = 0;   // 1024x1024x4 RG16F
-    // Phase 1: ping-pong advected foam fields (1024x1024x4 RGBA16F, +mips).
-    // R = foam, G/B = displacement in texels (advection increment). The
-    // freshly written buffer is rendered; the other is the previous frame's
-    // field (sampled by the assemble pass, never its mips).
+    // Ping-pong material foam fields (1024x1024x4 RGBA16F, +mips).
+    // R=active breaker, G=Jacobian area, B=breaker signal, A=residual.
+    // foamIndex_ always names the current readable/renderable field.
     unsigned int foamTex_[2] = {0, 0};
-    int foamIndex_ = 0;                       // 0/1: freshly written buffer
+    int foamIndex_ = 0;
     unsigned int debugDataTex_        = 0;   // 1024x1024x4 RGBA16F
     unsigned int spectrumVisualTex_[kCascadeCount] = {0, 0, 0, 0}; // RGBA8 per cascade
     unsigned int animatedVisualTex_[kCascadeCount] = {0, 0, 0, 0}; // Phase 6: H(k,t) per cascade
@@ -396,13 +392,6 @@ private:
     float swellIntensity_ = 0.3f;
     // Throttle timer for the debug readback (see refreshSpectrumMaxAbs).
     float maxAbsReadTimer_ = 0.0f;
-    // Phase 3 P7b: foam prewarm timer. After initialize()/resource rebuild
-    // the foam textures are zero-filled; the assemble deltaTime is boosted
-    // 8x -> 1x over one second so the fields reach steady state in ~0.5 s
-    // instead of the 1-2 s cold start (dt scaling accelerates toward the
-    // SAME steady state — growth is linear, decay exponential in dt).
-    float foamPrewarmRemaining_ = 0.0f;
-    static constexpr float kFoamPrewarmTime = 1.0f;
 };
 
 }  // namespace engine::scene

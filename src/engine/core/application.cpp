@@ -431,6 +431,13 @@ void Application::beginFrame() {
     renderEditorChrome();
     handleEditorShortcuts();
     routeSceneInput();
+    if (auto* scenario = scenarioRegistry_.activeScenario(); scenario != nullptr) {
+        if (editorContext_.viewportFocused() || input_.isSceneInputEnabled()) {
+            scenario->onInput(input_, time_.deltaTime());
+        }
+        cameraController_.setEnabled(
+            input_.isSceneInputEnabled() && !scenario->capturesSceneCamera());
+    }
     cameraController_.update(input_, time_.deltaTime());
 }
 

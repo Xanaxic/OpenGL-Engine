@@ -6,8 +6,10 @@
 #include "engine/renderer/passes/final_composite_pass.h"
 #include "engine/renderer/sun_renderer.h"
 #include "engine/scene/environment_state.h"
+#include "engine/scene/ocean_boat.h"
 #include "engine/scene/ocean_fft_plan_content.h"
 #include "engine/scene/ocean_fft_plan_simulation.h"
+#include "engine/scene/ocean_surface_query.h"
 #include "engine/runtime/scenario.h"
 
 namespace engine::asset {
@@ -29,6 +31,8 @@ public:
     const char* getName() const override;
     void onAttach() override;
     void onDetach() override;
+    void onInput(const engine::core::Input& input, float deltaTime) override;
+    bool capturesSceneCamera() const override;
     void onUpdate(float deltaTime) override;
     void onRender(engine::renderer::RenderContext& context) override;
     void onResize(int width, int height) override;
@@ -46,6 +50,8 @@ private:
     engine::scene::EnvironmentState      environmentState_;
     engine::scene::OceanFftPlanSimulation oceanFft_;
     engine::scene::OceanFftPlanContent   oceanContent_;
+    engine::scene::OceanSurfaceQuery     surfaceQuery_;
+    engine::scene::OceanBoat             boat_;
     engine::renderer::EnvironmentRenderer environmentRenderer_;
     engine::renderer::SunRenderer        sunRenderer_;
     engine::renderer::HdrSceneBuffer     hdrSceneBuffer_;
@@ -55,15 +61,26 @@ private:
     int   width_      = 1280;
     int   height_     = 720;
     float time_       = 0.0f;
+    float lastDeltaTime_ = 0.0f;
     bool  firstFrame_ = true;
+    bool  boatControlEnabled_ = true;
+    bool  previousResetKey_ = false;
+    bool  previousCameraKey_ = false;
+    glm::vec3 chaseHeading_{0.0f, 0.0f, -1.0f};
+    int   boatWaveSettleFrames_ = 0;
+    std::vector<SceneNodeInfo> sceneNodes_;
     // Phase 8d: uniform scale applied to all cascade fade ranges when
     // syncing into the surface shader (plan section 35 tuning, no rebuild).
     float fadeScale_  = 1.0f;
+    // Phase 2 dramatization (A): Wave Scale slider value — a render-time
+    // displacement scale (written to OceanFftPlanContent::displacementScale,
+    // no spectrum rebuild), NOT a spectrum amplitude multiplier.
+    float waveScale_  = 1.0f;
     // Swell band controls (plan section 24.x): mirrored into the secondary
     // spectrum via OceanFftPlanSimulation::setSwellParams (rebuild-triggering).
     float swellDirDeg_     = 40.0f;
-    float swellGamma_      = 6.0f;
-    float swellWavelength_ = 700.0f;
+    float swellGamma_      = 7.0f;
+    float swellWavelength_ = 300.0f;
 };
 
 }  // namespace engine::runtime

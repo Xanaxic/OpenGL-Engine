@@ -11,6 +11,7 @@
 // geometry carries the long waves, the normals and foam carry the detail.
 
 in vec3 vWorldPos;
+in vec2 vRestXZ;
 flat in float vLodLevel;   // quadtree LOD level (debug view 7)
 
 out vec4 FragColor;
@@ -36,14 +37,14 @@ uniform vec3  uWaterScatterColor;     // (0.02, 0.35, 0.45)
 uniform vec3  uAbsorption;            // (0.35, 0.12, 0.06)
 uniform float uTransmissionStrength;  // 1.0
 uniform float uFoamStrength;          // global foam intensity multiplier (>=1 amplifies)
-uniform vec3  uFoamColor;             // (0.65, 0.68, 0.65)
+uniform vec3  uFoamColor;             // ~0.42 linear reflectance
 uniform float uFoamRoughnessAdd;      // 0.4
 uniform float uFoamMipBias;           // Phase 2 P4: foam mip bias (~-1.0),
                                       // keeps sparse far-field foam from
                                       // averaging faint
 // Phase 3 P5: aged-foam tint scale — fresh whitecap color x this = gray
 // aged color (aged-foam albedo ~0.22 vs fresh ~0.5, spectrally flat).
-uniform float uFoamOldColorScale;     // ~0.55
+uniform float uFoamOldColorScale;     // ~0.72
 // Phase 3 P8: foam micro-normal grain (value noise, analytic gradient).
 // 0 = off. Only affects the foam's own diffuse term — N, Fresnel,
 // reflections and the sun glint stay untouched.
@@ -58,14 +59,6 @@ uniform float uFoamNormalFadeEnd;     // ~80 m
 uniform float uFoamVariationScale;      // layer 1 wavelength (~96 m)
 uniform float uFoamVariationScale2;     // layer 2 wavelength (~256 m)
 uniform float uFoamVariationStrength;   // +- amplitude (~0.25)
-// Emergence modulation: breaks the "all crests foam in sync" breathing
-// (foam generation is a deterministic function of the spectrum phases, so
-// every location's crest foam appeared/disappeared at the same wave
-// period). A world-space noise rolling with time gives each location an
-// independent phase, so successive crests foam with varying strength.
-uniform float uFoamEmergenceScale;      // spatial scale (~32 m)
-uniform float uFoamEmergenceSpeed;      // noise drift (m/s, ~5)
-uniform float uFoamEmergenceStrength;   // +- amplitude (~0.3)
 uniform float uMaxEnvironmentMip;     // reflection LOD range
 
 // Debug view selector (plan section 44): 0 = final, 1 = normal,
@@ -76,10 +69,11 @@ uniform int uDebugMode;
 // Per-pixel FFT field (moved from the TES).
 uniform sampler2DArray uDisplacementFoam;   // layer c: (Dx, Dy, Dz, foam mirror)
 uniform sampler2DArray uSlopeData;          // layer c: (Sx, Sz), corrected
-uniform sampler2DArray uFoamData;           // layer c: advected foam field
+uniform sampler2DArray uFoamData;           // layer c: material active/residual foam
 uniform float uCascadeLength[4];            // L_c (m) per cascade
 uniform float uCascadeWeight[4];            // displacement weights
 uniform float uSlopeWeight[4];              // slope weights
+uniform float uDisplacementScale;           // render-time height scale (wave scale)
 uniform float uFoamWeight[4];               // foam weights (plan 29/31)
 uniform float uFoamBias;                    // plan 31: foam offset b_c (~0.15)
 uniform int   uCascadeEnabled[4];           // per-cascade switch
@@ -143,13 +137,11 @@ float foamNoiseGrad(vec2 p, out vec2 grad) {
 // the same loop with the exact same UV so the normal belongs to the
 // displaced point.
 //
-// Foam is advected IN THE FIELD (temporal semi-Lagrangian, assemble pass):
-// the foam texture moves with the water parcels every frame, so the render
-// samples it at the SAME undisplaced position as the displacement — no
-// render-side re-offset and no render-side crest gate (the spawn gate in
-// the assemble pass is the only one; a re-gate here defeated the temporal
-// decay and made foam breathe with the long swell).
-void fftField(vec2 worldXZ, out vec3 disp, out vec2 slope,
+// The caller supplies the exact material/rest coordinate interpolated from
+// the displaced mesh. Every cascade samples displacement, slope and foam at
+// that same coordinate; no approximate inverse-choppy reconstruction is
+// needed, so active foam stays registered to the rendered crest.
+void fftField(vec2 restXZ, out vec3 disp, out vec2 slope,
               out float foam, out float foamOld) {
     disp  = vec3(0.0);
     slope = vec2(0.0);
@@ -157,51 +149,28 @@ void fftField(vec2 worldXZ, out vec3 disp, out vec2 slope,
     foamOld = 0.0;
     // R7: effective eye distance, VERBATIM the vertex-shader expression so
     // geometry density, texture mip and cascade fades stay consistent.
-    const vec2 dXZ = worldXZ - uCameraPos.xz;
+    const vec2 dXZ = restXZ - uCameraPos.xz;
     const float dist = sqrt(dot(dXZ, dXZ)
                           + uLodAltitudeBlend * uLodAltitudeBlend * uCameraPos.y * uCameraPos.y);
-    // Per-cascade synthesized horizontal displacement — the foam field of
-    // cascade c lives in cascade c's REST grid, so the render must invert
-    // the choppy map with cascade c's OWN displacement.
-    vec2 dispCxz[4];
     for (int c = 0; c < 4; ++c) {
         if (uCascadeEnabled[c] == 0) {
-            dispCxz[c] = vec2(0.0);
             continue;
         }
         // NO fract() here: the textures use GL_REPEAT, and fract would make
         // the UV jump at every wrap line, exploding the screen derivatives
         // that automatic mip selection relies on (LOD would spike to the
         // coarsest mip on a 1-2px band — the visible "tile grid" seams).
-        const vec2 uv = worldXZ / max(uCascadeLength[c], 1e-4);
+        const vec2 uv = restXZ / max(uCascadeLength[c], 1e-4);
         const vec4 d = texture(uDisplacementFoam, vec3(uv, float(c)));
         const vec2 s = texture(uSlopeData, vec3(uv, float(c))).rg;
+        // R = current active breaker, A = residual material foam.
+        const vec2 fc = texture(uFoamData, vec3(uv, float(c)), uFoamMipBias).ra;
 
         const float aDisp = 1.0 - smoothstep(uDispFadeStart[c], uDispFadeEnd[c], dist);
         const float aNorm = 1.0 - smoothstep(uNormalFadeStart[c], uNormalFadeEnd[c], dist);
         const vec3 dC = uCascadeWeight[c] * aDisp * d.xyz;
         disp  += dC;
-        dispCxz[c] = dC.xz;
-        slope += uSlopeWeight[c] * aNorm * s;
-    }
-
-    for (int c = 0; c < 4; ++c) {
-        if (uCascadeEnabled[c] == 0) {
-            continue;
-        }
-        // Inverse choppy mapping: the water parcel now at worldXZ sits at
-        // the rest position (worldXZ - disp_c) in cascade c's grid, and the
-        // foam field is stored in the rest grid — sample it there so the
-        // foam lands ON the crest instead of lagging a full displacement
-        // behind it. No fract (REPEAT + auto mip).
-        const vec2 uvF = (worldXZ - dispCxz[c]) / max(uCascadeLength[c], 1e-4);
-        // Phase 2 P4: negative bias selects a finer-than-automatic mip so
-        // the sparse far-field foam does not dilute to a faint average.
-        // GLSL clamps negative LOD to level 0, so the near field is
-        // unaffected.
-        // Phase 3 P5: R = fresh foam, A = aged foam (same bilinear fetch).
-        const vec2 fc = texture(uFoamData, vec3(uvF, float(c)), uFoamMipBias).ra;
-        const float aDisp = 1.0 - smoothstep(uDispFadeStart[c], uDispFadeEnd[c], dist);
+        slope += uDisplacementScale * (uSlopeWeight[c] * aNorm * s);
         foam    += uFoamWeight[c] * aDisp * fc.x;
         foamOld += uFoamWeight[c] * aDisp * fc.y;
     }
@@ -212,29 +181,20 @@ void fftField(vec2 worldXZ, out vec3 disp, out vec2 slope,
     // high-contrast blobs are locked in ~3x3 repeats). Layer 1 (96 m)
     // covers the C3 period, layer 2 (256 m, 180 deg phase across a C2
     // copy) covers the C2 period; 60/40 mix.
-    // Emergence modulation (same spot): a world-space noise drifting with
-    // time (~5 m/s, 32 m scale -> ~6 s fluctuation per location) gives each
-    // location an independent phase, so successive wave crests foam with
-    // varying strength instead of all breathing in sync at the wave period.
-    // Both factors apply to both channels (aged ratio unaffected), before
-    // the bias clamp so the modulation is not truncated. Uses uTime (the
-    // scaled scene time), so pausing freezes the emergence like the waves.
-    vec2 vg1, vg2, eg;
-    const float n1 = foamNoiseGrad(worldXZ / uFoamVariationScale, vg1);
-    const float n2 = foamNoiseGrad(worldXZ / uFoamVariationScale2 + 37.7, vg2);
+    // Stable material-space variation breaks texture repetition without a
+    // time-scrolling opacity mask. The latter made foam appear to lag or
+    // breathe independently of the crest that generated it.
+    vec2 vg1, vg2;
+    const float n1 = foamNoiseGrad(restXZ / uFoamVariationScale, vg1);
+    const float n2 = foamNoiseGrad(restXZ / uFoamVariationScale2 + 37.7, vg2);
     const float noiseMix = 0.6 * n1 + 0.4 * n2;
-    const float emergence = 1.0 + uFoamEmergenceStrength
-        * (2.0 * foamNoiseGrad(worldXZ / uFoamEmergenceScale
-                               + vec2(uTime * uFoamEmergenceSpeed), eg) - 1.0);
-    const float variation = (1.0 + uFoamVariationStrength * (2.0 * noiseMix - 1.0))
-                          * emergence;
+    const float variation = 1.0 + uFoamVariationStrength * (2.0 * noiseMix - 1.0);
     foam *= variation;
     foamOld *= variation;
-    // Total coverage keeps the old semantics (foamStrength / glint / mip
-    // bias chain unchanged); the aged share is computed from the raw
-    // (pre-bias) pair for the color grading.
+    // Residual is already diffuse and spatially thin, so it uses a smaller
+    // bias than the dense active breaker channel.
     foam = clamp(foam - uFoamBias, 0.0, 1.0);
-    foamOld = clamp(foamOld - uFoamBias, 0.0, 1.0);
+    foamOld = clamp(foamOld - 0.35 * uFoamBias, 0.0, 1.0);
 }
 
 // Beckmann normal distribution (plan section 38).
@@ -272,7 +232,7 @@ void main() {
     } else {
         vec3 disp;
         vec2 slope;
-        fftField(vWorldPos.xz, disp, slope, rawFoam, rawFoamOld);
+        fftField(vRestXZ, disp, slope, rawFoam, rawFoamOld);
         // N = normalize(-Sx, 1, -Sz); normalStrength applied once here.
         N = normalize(vec3(-slope.x, 1.0, -slope.y));
     }
@@ -290,8 +250,39 @@ void main() {
     // --- Fresnel (plan section 37) ---
     float F = kF0 + (1.0 - kF0) * pow(1.0 - ndv, 5.0);
 
+    // --- Foam topology and union coverage -------------------------------
+    // Active breakers stay dense along the current crest. Residual foam is
+    // cut by two stable ridged-noise octaves into connected filaments with a
+    // fine grain. Detail fades to its mean in the distance to avoid shimmer.
+    const float distF = length(vWorldPos.xz - uCameraPos.xz);
+    const float nearMask = 1.0 - smoothstep(uFoamNormalFadeStart, uFoamNormalFadeEnd, distF);
+    vec2 topologyGrad0, topologyGrad1;
+    const vec2 rot = vec2(-0.8372, 0.5472);
+    // Coarse period is ~2 m at the default scale, so residual filaments stay
+    // legible instead of averaging into sub-pixel gray grain.
+    const float topology0 = foamNoiseGrad(vRestXZ * (0.16 * uFoamNormalScale),
+                                          topologyGrad0);
+    const vec2 topologyP = vec2(dot(rot, vRestXZ) * (0.70 * uFoamNormalScale),
+                                dot(vec2(rot.y, -rot.x), vRestXZ)
+                                    * (0.70 * uFoamNormalScale));
+    const float topology1 = foamNoiseGrad(topologyP + 19.7, topologyGrad1);
+    const float ridge = 1.0 - abs(2.0 * topology0 - 1.0);
+    const float filament = smoothstep(0.34, 0.74, 0.72 * ridge + 0.28 * topology1);
+    const float activeFoam = clamp(rawFoam * uFoamStrength, 0.0, 1.0);
+    const float residualFoam = clamp(rawFoamOld * uFoamStrength, 0.0, 1.0);
+    const float activeCoverage = activeFoam
+        * mix(0.82, mix(0.72, 1.0, topology1), nearMask);
+    // Lift weak residuals without changing active crest brightness. Outside
+    // the filaments the near-field floor stays low, avoiding a gray veil.
+    const float residualDensity = 1.0 - exp(-2.5 * residualFoam);
+    const float structuredResidual = mix(0.06, 1.28, filament);
+    const float residualCoverage = clamp(
+        residualDensity * mix(0.45, structuredResidual, nearMask), 0.0, 1.0);
+    const float foam = clamp(
+        1.0 - (1.0 - activeCoverage) * (1.0 - residualCoverage),
+        0.0, 1.0);
+
     // --- Sun glint specular (plan section 38, research P0) ---
-    const float foam = clamp(rawFoam * uFoamStrength, 0.0, 1.0);
     const float hdv = max(dot(H, V), 0.0);
     const float hdl = max(dot(H, L), 0.0);
     // Phase 2 P3: foam adds roughness to BOTH the sun-glint NDF and the
@@ -339,21 +330,22 @@ void main() {
     // Phase 3 P5: the aged share drives the fresh-bright -> aged-gray mix
     // (fresh albedo ~0.5 vs aged ~0.22, both spectrally flat -> a gray tint
     // derived by scaling the fresh color rather than a separate rgb).
-    const float agedRatio = rawFoamOld / max(rawFoam, 1e-4);
+    const float agedRatio = residualCoverage
+                          / max(activeCoverage + residualCoverage, 1e-4);
     // Phase 3 P8: foam micro-normal grain — value noise, 2 octaves with
     // analytic gradients, gated by foam and faded over 20-80 m (program
     // noise shimmers far away). Only perturbs the foam's OWN diffuse term:
     // N, Fresnel, reflections and the sun glint stay untouched. Division
     // of labor with P3: P3 roughness = macro "foam is diffuse" (broadened
     // glint + blurred sky LOD), P8 grain = micro luminance variation.
-    const float distF = length(vWorldPos.xz - uCameraPos.xz);
-    const float nearMask = 1.0 - smoothstep(uFoamNormalFadeStart, uFoamNormalFadeEnd, distF);
+    // Topology is meter-scale, but lighting grain remains fine-scale.
     vec2 g1, g2;
-    const vec2 rot = vec2(-0.8372, 0.5472);   // cos/sin of ~147 deg, breaks axial lattice
-    foamNoiseGrad(vWorldPos.xz * uFoamNormalScale, g1);
-    foamNoiseGrad(vec2(dot(rot, vWorldPos.xz) * 2.1,
-                       dot(vec2(rot.y, -rot.x), vWorldPos.xz) * 2.1), g2);
-    const vec2 grain = (g1 * 0.55 + g2 * 0.45) * (foam * uFoamNormalStrength * nearMask);
+    foamNoiseGrad(vRestXZ * uFoamNormalScale, g1);
+    foamNoiseGrad(vec2(dot(rot, vRestXZ) * 2.1 * uFoamNormalScale,
+                       dot(vec2(rot.y, -rot.x), vRestXZ)
+                           * 2.1 * uFoamNormalScale), g2);
+    const vec2 grain = (g1 * 0.55 + g2 * 0.45)
+                     * (foam * uFoamNormalStrength * nearMask);
     const vec3 Nfoam = normalize(vec3(N.x + grain.x, N.y, N.z + grain.y));
     const float ndlF = max(dot(Nfoam, L), 0.0);
     vec3 foamLit = mix(uFoamColor, uFoamColor * uFoamOldColorScale, agedRatio)

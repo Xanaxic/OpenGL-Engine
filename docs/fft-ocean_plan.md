@@ -758,14 +758,14 @@ gamma >= 1e-4
 
 ```text
 windSpeed   = 5.0 m/s
-fetch       ≈ 8.88e6 m（≈8880 km）
-gamma       = 6.0
+fetch       ≈ 2.47e6 m（≈2470 km）
+gamma       = 7.0
 swell       = 0.8
 spreadBlend = 0.4
 windAngle   = 本级联主谱方向 + 40°（0.6981 rad）
 ```
 
-该配置推得的峰角频率 `omega_p ≈ 0.30 rad/s`，对应主波长 λ ≈ 700 m，落入 C0 长波带（256-2048 m）。方向相对主谱偏移 +40°，形成与本地风浪交叉的独立涌浪系统。
+该配置推得的峰角频率 `omega_p ≈ 0.4533 rad/s`（√(2π·9.81/300)），对应主波长 λ ≈ 300 m，落入 C0 长波带（256-2048 m）。方向相对主谱偏移 +40°，形成与本地风浪交叉的独立涌浪系统。
 
 ### 8.4.1 参数↔控件映射
 
@@ -773,12 +773,12 @@ windAngle   = 本级联主谱方向 + 40°（0.6981 rad）
 | --- | --- | --- |
 | Swell Intensity | `swellIntensity_` | 持久乘数，默认 0.3；`setSeaState` 中作用于次级谱 `scale * kCascadeScaleWeight[c] * swellIntensity_`，海况切换不吞并该值 |
 | Swell Direction | `spectra_[c*2+1].windAngle` | 方向偏移（度），相对本级联主谱方向；`setSwellParams` 写入 |
-| Swell Gamma | `spectra_[c*2+1].gamma` | 峰值增强系数，clamp 到 [1, 7]，非有限值回退 6.0 |
-| Swell Wavelength | `spectrumFetch_[c*2+1]` | 滑块给出目标波长 λ，经 λ→fetch 逆公式反推 fetch 后写入 |
+| Swell Gamma | `spectra_[c*2+1].gamma` | 峰值增强系数，clamp 到 [1, 7]，非有限值回退 7.0 |
+| Swell Wavelength | `spectrumFetch_[c*2+1]` | 滑块给出目标波长 λ，经 λ→fetch 逆公式反推 fetch 后写入（默认 300 m） |
 
 ### 8.4.2 λ→fetch 逆公式
 
-给定目标波长 λ（clamp 到 [150, 1500] m，非有限值回退 700 m），先求峰角频率，再反推风区长度：
+给定目标波长 λ（clamp 到 [150, 1500] m，非有限值回退 300 m），先求峰角频率，再反推风区长度：
 
 $$
 \omega_p=
@@ -797,17 +797,52 @@ $$
 
 其中 U_swell = 5.0 m/s（constexpr `kSwellWindSpeed`），g 为场景重力（global_.gravity，≤ 0 时回退 9.81）。`setSwellParams(intensity, directionOffsetDeg, gamma, wavelengthM)` 对全部 4 个次级槽位执行该推导，并调用 `markSpectrumDirty()` 触发频谱重建（重建触发条件见 §24.1，windSpeed/fetch/gamma/spreadBlend/swell 均需重建）。
 
+示例（默认 λ = 300 m）：ω_p = √(2π·9.81/300) ≈ 0.4533 rad/s，F = (9.81²/5)·(22/0.4533)^(1/0.33) ≈ 2.47e6 m（≈2470 km）。
+
 ### 8.4.3 sigma_total 归一化
 
-为把能量向长波倾斜，级联权重从 `{0.29, 0.86, 1.71, 2.29}` 重新平衡为 `{1.1, 1.0, 1.4, 2.2}`：
+为把能量向长波倾斜（C0/C1 长波主导、C3 降噪，"大浪上骑小浪、峰谷分明"），级联权重从 `{1.1, 1.0, 1.4, 2.2}` 重新平衡为 `{1.29, 1.01, 0.65, 0.57}`（不是计划中的 `{1.8, 1.4, 0.9, 0.8}`）：
 
-- 旧 Σw² = 8.9919，新 Σw² = 9.01，偏差 < 0.3%。
-- Σw² ≈ 9.0 只是初始启发值，不构成能量守恒的证明：次级谱 wind/fetch/γ 变化会改变谱积分，总能量随之变化。
+- **归一化模型是 m0 加权，不是简单 Σw²**：门禁实际对比 `sigmaTotal = sqrt(Σ_c w_c²·m0_c)`（m0 加权的平方和）与目标 `lastHs/4 × globalAmplitude`。因为 C0+C1 在 300 m 主峰处（post-C 谱，fetch 2.47e6）持有约 78% 的频带 m0，相对能量约为 C2+C3 的 19 倍，长波加权对总方差的抬升远快于 Σw² 的线性预测。
+- 计划权重 `{1.8, 1.4, 0.9, 0.8}` 实测 **relErr = +0.634 失败**（Σw² 从 9.01 落到 6.65，但 sigmaTotal 反而 ×1.392 上升）。
+- **Phase 2（能量重配，已落地）**：通过门禁的最终权重 = 原值 `{1.1, 1.0, 1.4, 2.2}` × **0.718（m0 加权归一化）** = `{1.29, 1.01, 0.65, 0.57}`，实测 **relErr ≈ +0.006**（<0.25 通过，sea state 2）。
+- **Phase 3（泡沫激活，目标态）**：级联权重更新为 **`{1.0, 0.9, 1.1, 1.4}`**。m0 份额实测 `{7.9, 80.1, 11.5, 0.6}%`：C1 以 ~80% m0 主导，权重**不可升**（升则门禁必炸）；C3 权重 1.4 → σ_C3 = 0.056 × 2.46 ≈ **0.138 > 0.13（seaGate 阈值）** → **seaGate 打开，默认海况即出碎闪泡沫**。
+- lambdaBar 不变（每级联均匀缩放抵消），绝对浪高降 ~28%，由 render-time wave scale 补偿，**不要**为提高绝对高度回调权重，**也不要**再从 Σw² 反推权重（该线性模型已被实测证伪）。
 - 权威校验是 GPU 实测回读的 `sigmaTotal` 与目标 `lastHs/4 × globalAmplitude` 对比，相对误差 `|relErr| < 25%` 为通过标准（见 §46 自动验收测试）。
 
-### 8.4.4 已知限制
+### 8.4.4 wave scale（render-time 位移缩放）
+
+`wave_scale` 滑块（范围 0.5-3.0）**不是**频谱振幅倍率，而是 **render-time 位移缩放**：经 `uDisplacementScale` uniform 在顶点/片元着色器采样后相乘。
+
+- 顶点：`return disp * uDisplacementScale;`，几何 Dx/Dy/Dz 同步缩放；法线/斜率跟随几何（frag 中 `slope += uDisplacementScale * (uSlopeWeight[c] * aNorm * s)`）。
+- 泡沫**不缩放**（foam 累加不乘 uDisplacementScale，保持 Jacobian 物理语义，避免大 scale 下泡沫泛滥）。
+- 频谱振幅 `uGlobalAmplitude` 固定 1.0，滑块**不再**改写它（sigma 门禁目标 `lastHs/4 × globalAmplitude` 依赖其 = 1.0）；wave scale 只放大渲染位移，不动频谱能量。
+
+### 8.4.5 已知限制
 
 FFT 海面在每 2048 m 重复一次（2048 m 周期）。这是 FFT 路线（用户明确选择 FFT-only）的固有代价，本设计未应用 Gerstner 平铺修复；Gerstner 仅以禁止/未来工作形式见 §48，未实施。
+
+### 8.4.6 泡沫载体与阈值（Phase 3 / 3.5）
+
+**泡沫的物理前提**是位移 Jacobian 压缩：
+
+$$
+J=(1+\lambda D_{xx})(1+\lambda D_{zz})-\lambda^2 D_{xz}^2
+$$
+
+该式在**短波（k 大）**上最易成立：位移导数 Dxx/Dzz/Dxz 的频谱量级随波数 k 增长，短碎浪最容易把 J 压到 1 以下，因此泡沫主载体放在 C3（主）与 C2（次级）。**Phase 3.5 把 C1/C2 的 choppy lambda 提陡（1.6/2.0 → 2.8/3.0），让 C1 长浪脊（64-256 m）也达到压缩阈值**，大浪卷上出现可见白沫；C0（256-2048 m）k 仍太小、不压缩，权重仅为残余。
+
+- `kCascadeScaleWeight`：**`{1.0, 0.9, 1.1, 1.4}`**（m0 份额 `{7.9, 80.1, 11.5, 0.6}%`，C1 主导不可升；C3 权重 1.4 → σ_C3 ≈ 0.138 打开 seaGate(0.13) → 默认海况即出碎闪泡沫）。
+- `kLambdaBase`：**`{1.3, 2.8, 3.0, 1.8}`**（C1/C2 提陡让压缩达阈值：C1 1.6→2.8（J_min ≈ 0.48，comp 13%→40%）、C2 2.0→3.0（J_min ≈ 0.16，comp 48%→80%）；C0 1.3、C3 1.8 保持，C3 仍为泡沫主载体）。
+- **有效 λ clamp（Phase 3.5 新增）**：全局 lambda 滑块 × 级联 lambda 处 clamp：`effLambda = min(global · cascade, 4.0)`（lambdaX/lambdaZ 同理）。防用户拉满全局 slider（2.0）时 C2 有效 λ = 6.0 折叠（λ·Dxx = 1.31；C2 折叠阈值 ≈ 4.35）；默认路径（全局 1.0）零变化。
+- `foamAddRate`：6 → **20**（泡沫积累速率，steady T* = 0.3125·addRate·S·crest·sea·curv 线性提升；C3 由 foamWeight 0.6 补偿饱和）。
+- `kFoamWeights`：**`{0.4, 0.3, 1.0, 0.6}`**（C3 1.0→0.6 为饱和补偿：addRate 20 时 C3 T* = 6.25 饱和，降权防泡沫带过宽"海面全白"；C0 0.4、C1 0.3、C2 1.0 保持）。
+- `foamCurvStart`：0.02 → **0.005**（C1 长浪脊 curvNorm ≈ 0.03 过关卡，curvMask 0.043→0.17，4× 开启；foamCurvFull 0.1 保持）。
+- `jacobianThreshold`：0.55 → **0.8**，注意是**提高**不是降低：compression=(thr−J)/thr，阈值越高弱压缩越易出泡沫；0.8 在滑块范围 [0.5, 1.0] 内。
+- `foamCrestGate`：0.4 → **0.25**（crestMask smoothstep 加宽垂直泡沫带）。
+- **compression³→²（Phase 3.5 唯一 shader 改动）**：assemble.comp 中 compression 由**三次方改为平方**：中等压缩（raw 0.22+）也出泡沫，泡沫带更宽（用户要"看得见"）。注意单独不生效（comp² = 0.017 < minComp 0.05），可见性依赖 λ 提陡（C1/C2 的 2.8/3.0）。
+
+**泡沫数学证明验收**（替代截图门禁，agent 可执行）：从运行日志 phase7 读 per-cascade max Dxx/Dzz/Dxz，计算 `J_min_c = (1−λ_c·Dxx)(1−λ_c·Dzz)−λ_c²·Dxz²`（λ = {1.3, 2.8, 3.0, 1.8}）。Phase 3 断言 `J_min_C3 < 0.8`（λ_C3 = 1.8 仍成立，泡沫确实产生）；**Phase 3.5 新增断言 T*_C1 > 0.2**（保守 curvMask 0.17：T*_C1 = 0.3125·20·S·0.17·crest(1)·sea(1)，max-Dxx texel），并验证泡沫沿 crest **≥ 2 个 C1 texel**（≥ 4 m），防"crest-tip 细丝不可见"；C0 仍不压缩（λ 1.3）。
 
 ---
 

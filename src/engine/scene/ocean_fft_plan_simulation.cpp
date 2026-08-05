@@ -7,10 +7,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <vector>
@@ -50,6 +52,32 @@ unsigned int compileCompute(const std::filesystem::path& path) {
             + path.filename().string() + "]: " + log);
     }
     return id;
+}
+
+// CPU mirror of ocean_fft_plan_spectrum.comp::cascadeBandWeight. Phase 8
+// uses this to validate the actual design invariant — partition of unity in
+// the deliberately shared 10% windows — rather than inferring overlap from
+// spectrum centroids, which vary with sea state and JONSWAP peak placement.
+double cascadeBandWeightCpu(double kLength,
+                            double minimumWavelength,
+                            double maximumWavelength) {
+    constexpr double kPi = 3.14159265358979323846;
+    const double kMin = 2.0 * kPi / maximumWavelength;
+    const double kMax = 2.0 * kPi / minimumWavelength;
+    const double hLow = 0.1 * kMin;
+    const double hHigh = 0.1 * kMax;
+    if (kLength < kMin - hLow || kLength > kMax) {
+        return 0.0;
+    }
+    if (kLength < kMin) {
+        const double t = (kLength - (kMin - hLow)) / (std::max)(hLow, 1e-12);
+        return 0.5 - 0.5 * std::cos(kPi * t);
+    }
+    if (kLength <= kMax - hHigh) {
+        return 1.0;
+    }
+    const double t = (kLength - (kMax - hHigh)) / (std::max)(hHigh, 1e-12);
+    return 0.5 - 0.5 * std::cos(kPi * (1.0 - t));
 }
 
 // ---------------------------------------------------------------------------
@@ -106,7 +134,7 @@ constexpr float kCascadeWindAngle[OceanFftPlanSimulation::kCascadeCount] = {
      0.3491f};  // C3: +20 deg (chop most dispersed)
 // Wind speed (m/s) driving the low-frequency swell band's JONSWAP fetch
 // derivation: U_swell = 5 m/s with the inverse formula gives a fetch of
-// ~8880 km for a ~700 m peak wavelength.
+// ~2470 km for a ~300 m peak wavelength.
 constexpr float kSwellWindSpeed = 5.0f;
 
 }  // namespace
@@ -154,20 +182,22 @@ void OceanFftPlanSimulation::initialize() {
     engine::core::Logger::info("OceanFftPlanSimulation: programs built.");
 
     // Per-cascade foam contribution weights (plan section 29), rebalanced
-    // by physical breaking rate (user-approved): whitecaps come from the
-    // SHORT wind-sea waves breaking, long swell (C0/C1) barely breaks —
-    // so long waves get little foam and mid/short waves carry the white
-    // caps. C1 0.15 (was 0.5): its crest foam formed big solid slabs that
-    // dominated the view; C2 0.9 + C3 0.55 (were 0.35/0.35): the silky
-    // fine foam the user likes (C3 raised 0.35 -> 0.55 to bring back the
-    // non-crest chop foam after the narrow-band tuning). The compression
-    // low-pass (GPT cut 5) keeps the many-small-crests "comma" pattern
-    // from becoming individual islands.
-    // C0 0.4 (was 0.0): GAME-STYLIZATION — long-wave crests also throw
-    // whitecaps for the Sea-of-Thieves feel (paired with kLambdaBase[0]
-    // 1.3, the folded C0 crests carry enough curvature to trigger foam);
-    // C1-C3 untouched.
-    constexpr float kFoamWeights[kCascadeCount] = {0.4f, 0.15f, 0.9f, 0.8f};
+    // for the C3/C2 foam-carrier model (Metis pre-solved): foam births
+    // from wave compression (J < thr in assemble.comp), and ONLY the
+    // short cascades can compress — J swings ~ lambda*sigma*k, so C0/C1
+    // (k too small) never fold and their foam weights are RESIDUAL only
+    // (dead weight otherwise — expect NO foam from the long swells).
+    //   C3 0.8 -> 1.0: PRIMARY foam carrier — its J dips below the 0.8
+    //     threshold at the default sea state (seaGate open).
+    //   C2 0.9 -> 1.0: secondary carrier — storm-state white bands.
+        //   C0 0.6 -> 0.4: lowered — C0 never compresses, the weight was
+        //     spinning empty.
+        //   C1 0.3: kept — C1 also never compresses (~0.03 J swings, below
+        //     any threshold), so raising it would be wasted work.
+        //   C3 1.0 -> 0.6: saturation guard — addRate 20 (foamAddRate) puts
+        //     C3's steady T* at 6.25 (saturated); 0.6 keeps the C3 foam band
+        //     from whitening the whole surface.
+        constexpr float kFoamWeights[kCascadeCount] = {0.4f, 0.3f, 1.0f, 0.6f};
 
     // Per-cascade physical coverage (plan section 4).
     for (int c = 0; c < kCascadeCount; ++c) {
@@ -209,15 +239,23 @@ void OceanFftPlanSimulation::initialize() {
         cascades_[c].normalFadeEnd         = kDispFadeEnd[c];
         // Per-cascade choppy strength (plan 26): long swells fold easily
         // (small lambda), short chop needs strong lambda for sharp crests.
-        // Effective lambda = global.lambdaX * cascade.lambdaX (assemble).
-        // C3 1.5 (was 2.0): C3's J swings are ~lambda*sigma*k with k~6, so
-        // lambda 2.0 kept foam even at near-calm sea states (see the
-        // seaGate in the assemble shader); 1.5 weakens the low-state
-        // compression while keeping the high-state chop.
-        // C0 1.3 (was 0.8): GAME-STYLIZATION — long-wave crests fold sharply
-        // into standing "wave walls" (Sea-of-Thieves exaggerated look) while
-        // keeping the physical FFT band; C1-C3 untouched.
-        constexpr float kLambdaBase[kCascadeCount] = {1.3f, 1.2f, 1.7f, 1.5f};
+        // Effective lambda = global.lambdaX * cascade.lambdaX (assemble);
+        // the global lambda slider (default 1.0, max 2.0) multiplies here
+        // at simulation.cpp:1726 (uLambdaX uniform).
+        //   C3 1.5 -> 1.8: PRIMARY foam carrier — lambda*Dxx_C3 must push
+        //     J below the 0.8 threshold at the default sea state (this is
+        //     the cascade that actually folds, so it carries the foam).
+        //   C2 1.7 -> 2.0: secondary carrier — partial compression
+        //     (J ~0.7) for the storm white bands. AMPLITUDE CEILING:
+        //     storm-state C2 weight beyond ~2.2x folds the surface — the
+        //     slider multiplies this lambda, so keep the ceiling in mind.
+        //   C1 1.6 -> 2.8, C2 2.0 -> 3.0: raised so compression reaches
+        //     the 0.8 threshold — C1 J_min 0.696 -> 0.482 (comp 13% -> 40%),
+        //     C2 0.414 -> 0.158 (comp 48% -> 80%). Folding pre-verified:
+        //     lam*Dxx < 1 at the max effective lambda (also clamped to 4.0
+        //     at the uniform site, see dispatchAssembleMaps), so no fold.
+        //   C0 1.3: long swell, smallest lambda, never compresses.
+        constexpr float kLambdaBase[kCascadeCount] = {1.3f, 2.8f, 3.0f, 1.8f};
         cascades_[c].lambdaX = kLambdaBase[c];
         cascades_[c].lambdaZ = kLambdaBase[c];
     }
@@ -241,16 +279,18 @@ void OceanFftPlanSimulation::initialize() {
         // parallel across scales — C0 long swell crossed -8 deg, the C1
         // main wind sea near-aligned (+5 deg keeps the dominant direction),
         // C2 mid waves and C3 chop spread further. spreadBlend 0.5 (was
-        // 0.8: 50/50 wide/narrow lobes -> shorter crests) and swell 0.2
-        // (was 0.5: the swell term NARROWS the peak lobe, ~+/-10 deg half
-        // width -> now ~+/-15 deg). Directional spreading is normalized,
-        // so total energy / sigma / foam amount are unchanged.
+        // 0.8: 50/50 wide/narrow lobes -> shorter crests) and swell 0.4
+        // (was 0.5, then 0.2: GAME-STYLIZATION — raising the swell term
+        // back toward 0.5 narrows the peak lobe for a more directional,
+        // "wall-of-water" look; 0.4 keeps ~+/-13 deg half width).
+        // Directional spreading is normalized, so total energy / sigma /
+        // foam amount are unchanged.
         primary.windAngle     = kCascadeWindAngle[c];
         // Wider directional spread (research D1-lite): breaks the single-
         // direction "整齐" look with crossing-wave texture.
         primary.spreadBlend   = 0.5f;
-        primary.swell         = 0.2f;
-        primary.gamma         = 3.3f;
+        primary.swell         = 0.4f;
+        primary.gamma         = 5.0f;
         // shortWaveFade 0.05: with the C3 band now extending to 0.5 m
         // (k=12.57), the fade must stay exp(-0.05^2*12.57^2) ~= 0.67 there
         // (plan: fill the 0.5-4 m micro chop) while still killing the
@@ -260,29 +300,27 @@ void OceanFftPlanSimulation::initialize() {
 
         SpectrumParams& secondary = spectra_[c * 2 + 1];
         // True low-frequency swell band: a long-range JONSWAP swell driven
-        // by a slow 5 m/s wind over an ~8880 km fetch (peak ~700 m, inside
-        // the C0 256-2048 m band) with a strongly peaked gamma 6 shape,
-        // crossing +40 deg from THIS cascade's primary (crests never
-        // parallel across the two systems), narrow focused lobe
-        // (spreadBlend low + swell high -> swell-like). Intensity is set
-        // in setSeaState via swellIntensity_; wind/fetch are owned by
-        // setSwellParams() alone.
+        // by a slow 5 m/s wind over a ~2470 km fetch (peak ~300 m, inside
+        // the C0 256-2048 m band) with a strongly peaked gamma 7 shape
+        // (GAME-STYLIZATION: sharper, taller swell peaks), crossing +40 deg
+        // from THIS cascade's primary (crests never parallel across the two
+        // systems), narrow focused lobe (spreadBlend low + swell high ->
+        // swell-like). Intensity is set in setSeaState via swellIntensity_;
+        // wind/fetch are owned by setSwellParams() alone.
         secondary.scale        = 0.0f;   // set in setSeaState
         secondary.windAngle    = kCascadeWindAngle[c] + 0.6981f;   // +40 deg
         secondary.spreadBlend  = 0.4f;
         secondary.swell        = 0.8f;
-        secondary.gamma        = 6.0f;
+        secondary.gamma        = 7.0f;
         secondary.shortWaveFade = 0.05f;
         spectrumWindSpeed_[c * 2 + 1] = kSwellWindSpeed;   // swell: slow wind
-        spectrumFetch_[c * 2 + 1]     = 8.88e6f;           // ~8880 km fetch
+        spectrumFetch_[c * 2 + 1]     = 2.47e6f;           // ~2470 km fetch
     }
 
     // Apply the default Sea State (sets U/F/scale for the primary spectra).
     setSeaState(seaState_);
 
     initialized_ = true;
-    // Phase 3 P7b: cold-start prewarm (see update() for the anneal logic).
-    foamPrewarmRemaining_ = kFoamPrewarmTime;
     engine::core::Logger::info("OceanFftPlanSimulation: initialized (1024^2 x 4 cascades).");
 }
 
@@ -312,27 +350,26 @@ void OceanFftPlanSimulation::setSeaState(float level) {
     // 1.15 = m0 reference at the calibration point (0.22 <-> 3.08 m).
     const float scale = 0.22f * (Hs / 3.08f) * std::sqrt(1.15f / (std::max)(m0, 1e-6f));
 
-    // Per-cascade energy redistribution — LONG-WAVE-FIRST rebalance: C0 is
-    // boosted ~3.8x (0.29 -> 1.1) so the swell band lands real energy in the
-    // long waves, C1/C2 lifted modestly, C3 roughly unchanged. Sum-of-squares
-    // check: old {0.29, 0.86, 1.71, 2.29} -> 0.0841+0.7396+2.9241+5.2441 =
-    // 8.9919; then {1.1, 1.0, 1.4, 2.2} -> 1.21+1.00+1.96+4.84 = 9.01
-    // (<0.3% delta), so sigma_total is approximately preserved. GAME
-    // STYLIZATION (Todo 7): C0 raised 1.1 -> 1.6 for the "wave wall" look,
-    // but the measured sigmaTotal gate (relErr < 0.25 vs lastHs/4 x
-    // globalAmplitude) was violated at every boost: 1.6f -> relErr 0.386
-    // FAIL, 1.4f -> relErr 0.296 FAIL (sum-of-squares {1.4,1.0,1.4,2.2} =
-    // 9.76). Per the plan failure chain, C0 is kept at the verified 1.1f
-    // baseline (relErr 0.174, Todo 6) so the Hs calibration holds; the
-    // stylization is carried by kLambdaBase[0]=1.3 and kFoamWeights[0]=0.4
-    // (neither touches the H0 spectrum). NOTE: Sum w^2
-    // is only an INITIAL heuristic — the authoritative check is the measured
-    // sigmaTotal vs lastHs/4 x globalAmplitude (relErr < 25%). The fetch cap
-    // above (min(300+60s, 450) km) keeps the primary storm peak in C1 — do
-    // NOT change it. Applied at the SPECTRUM level (not the render-time
-    // cascade weight) so slopeData and the normal lighting scale together
-    // with the geometry.
-    constexpr float kCascadeScaleWeight[kCascadeCount] = {1.1f, 1.0f, 1.4f, 2.2f};
+    // Per-cascade energy redistribution — C3/C2 foam-carrier rebalance
+    // (plan Todo 1, Metis pre-solved): the gate compares sigmaTotal =
+    // sqrt(Σ_c w_c²·m0_c), the m0-WEIGHTED sum of squares (see
+    // refreshSpectrumMaxAbs ~2054), against lastHs/4 x globalAmplitude.
+    // Measured m0 shares are {7.9, 80.1, 11.5, 0.6}% — C1 holds ~80% of
+    // the band m0, so its weight DOMINATES the gate and CANNOT be raised
+    // (any C1 boost blows the relErr gate). New weights {1.0, 0.9, 1.1,
+    // 1.4} are the pre-solved gate-safe set: expected relErr ≈ -6%
+    // (measured value is authoritative; must stay < 0.25).
+    // C3 weight 1.4 -> sigma_C3 = 0.056 x 2.46 ≈ 0.138 > 0.13, which
+    // OPENS the seaGate(0.13) in assemble.comp -> foam visible at the
+    // DEFAULT sea state (the whole point of this phase).
+    // Do NOT re-derive the weights from Σw² — that model was falsified
+    // (naive long-wave boosting raised total variance faster than Σw²
+    // predicted; the old {1.29,1.01,0.65,0.57} measured relErr +0.006).
+    // The fetch cap above (min(300+60s, 450) km) keeps the primary storm
+    // peak in C1 — do NOT change it. Applied at the SPECTRUM level (not
+    // the render-time cascade weight) so slopeData and the normal
+    // lighting scale together with the geometry.
+    constexpr float kCascadeScaleWeight[kCascadeCount] = {1.0f, 0.9f, 1.1f, 1.4f};
     for (int c = 0; c < kCascadeCount; ++c) {
         spectrumWindSpeed_[c * 2 + 0] = U;
         spectrumFetch_[c * 2 + 0]     = F;
@@ -367,16 +404,16 @@ void OceanFftPlanSimulation::setSwellParams(float intensity,
         g = 9.81f;
     }
 
-    // Wavelength: non-finite or < 150 m -> 700 m default, then clamped to
+    // Wavelength: non-finite or < 150 m -> 300 m default, then clamped to
     // [150, 1500] m so the swell peak stays inside the C0 256-2048 m band.
     if (!std::isfinite(wavelengthM) || wavelengthM < 150.0f) {
-        wavelengthM = 700.0f;
+        wavelengthM = 300.0f;
     }
     wavelengthM = (std::clamp)(wavelengthM, 150.0f, 1500.0f);
 
     // Inverse JONSWAP fetch derivation from the peak wavelength:
     //   omega_p = sqrt(2*pi*g / lambda),  F = (g^2 / U_swell) * (22 / omega_p)^(1/0.33)
-    // For 700 m at U=5 m/s this yields F ~ 8880 km (matches the initialize()
+    // For 300 m at U=5 m/s this yields F ~ 2470 km (matches the initialize()
     // default). Only the fetch is re-derived; U_swell stays kSwellWindSpeed.
     const float omegaP = std::sqrt(2.0f * 3.14159265f * g / wavelengthM);
     const float fetch  = (g * g / kSwellWindSpeed)
@@ -388,9 +425,9 @@ void OceanFftPlanSimulation::setSwellParams(float intensity,
     }
     swellIntensity_ = (std::clamp)(intensity, 0.0f, 1.0f);
 
-    // Peak-shape gamma: non-finite -> 6.0 default, clamped to [1, 7].
+    // Peak-shape gamma: non-finite -> 7.0 default, clamped to [1, 7].
     if (!std::isfinite(gamma)) {
-        gamma = 6.0f;
+        gamma = 7.0f;
     }
     gamma = (std::clamp)(gamma, 1.0f, 7.0f);
 
@@ -456,9 +493,6 @@ void OceanFftPlanSimulation::update(float time, float deltaTime) {
         createSSBOs();
         resourceDirty_ = false;
         spectrumDirty_ = true;
-        // Phase 3 P7b: the foam textures were zero-filled — boost the
-        // assemble deltaTime briefly so the fields reach steady state fast.
-        foamPrewarmRemaining_ = kFoamPrewarmTime;
     }
     if (spectrumDirty_) {
         uploadParams();
@@ -494,16 +528,7 @@ void OceanFftPlanSimulation::update(float time, float deltaTime) {
         // simTime = scaled absolute time: the same time base as the wave
         // phase evolution, so the jitter crawls with the waves and freezes
         // when timeScale is 0.
-        // Phase 3 P7b: prewarm boost 8x -> 1x linear anneal over one second
-        // after init/resource rebuild (timer only decreases, never retriggers).
-        float foamDt = deltaTime;
-        if (foamPrewarmRemaining_ > 0.0f) {
-            const float boost = 1.0f + 7.0f * (std::clamp)(
-                foamPrewarmRemaining_ / kFoamPrewarmTime, 0.0f, 1.0f);
-            foamDt = deltaTime * boost;
-            foamPrewarmRemaining_ -= deltaTime;
-        }
-        dispatchAssembleMaps(time * global_.timeScale, foamDt);
+        dispatchAssembleMaps(time * global_.timeScale, deltaTime);
         // mipmap generation reads level 0 written by the image store; make
         // sure the write is visible before the driver performs the downsample.
         glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
@@ -529,12 +554,47 @@ void OceanFftPlanSimulation::update(float time, float deltaTime) {
         }
     }
 
-    // Phase 8 acceptance: cascade synthesis (one-shot).
+    // Phase 8 acceptance: one-shot by default. The opt-in sweep is used by
+    // automated verification to rebuild and inspect every integer Sea State
+    // 0..10 without adding readback stalls to normal interactive startup.
     {
         static bool phase8Checked = false;
-        if (!phase8Checked && initialSpectrumTex_ != 0) {
+        static const bool phase8Sweep = std::getenv("OPENGL_ENGINE_PHASE8_SWEEP") != nullptr;
+        static int phase8SweepLevel = -1;
+        if (phase8Sweep && initialSpectrumTex_ != 0) {
+            if (phase8SweepLevel < 0) {
+                phase8SweepLevel = 0;
+                setSeaState(0.0f);
+            } else if (phase8SweepLevel <= 10) {
+                runPhase8Acceptance();
+                if (phase8SweepLevel == 10) {
+                    engine::core::Logger::info(
+                        "OceanFftPlanSimulation phase8 SeaState 0..10 sweep complete.");
+                    phase8SweepLevel = 11;
+                } else {
+                    ++phase8SweepLevel;
+                    setSeaState(static_cast<float>(phase8SweepLevel));
+                }
+            }
+        } else if (!phase8Checked && initialSpectrumTex_ != 0) {
             phase8Checked = true;
             runPhase8Acceptance();
+        }
+    }
+
+    // Optional delayed foam readback. Three seconds gives active breakers and
+    // their residual transfer enough time to coexist at the default state.
+    {
+        static const bool foamDiagnostics =
+            std::getenv("OPENGL_ENGINE_FOAM_DIAGNOSTICS") != nullptr;
+        static bool foamChecked = false;
+        static float foamDiagnosticAge = 0.0f;
+        if (foamDiagnostics && !foamChecked) {
+            foamDiagnosticAge += (std::max)(deltaTime, 0.0f);
+            if (foamDiagnosticAge >= 3.0f) {
+                foamChecked = true;
+                runFoamAcceptance();
+            }
         }
     }
 
@@ -741,10 +801,8 @@ void OceanFftPlanSimulation::createTextures() {
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
 
     // --- foam ping-pong: two 1024x1024x4 RGBA16F arrays + mip chain --------
-    // The advected foam field (temporal semi-Lagrangian, assemble pass).
-    // R = foam, G/B = the frame's displacement in texels (next frame's
-    // advection increment). Sampled by the render with automatic mip
-    // selection; the assemble pass imageLoads level 0 only.
+    // Material foam field. R=active, G=Jacobian area, B=breaker signal,
+    // A=residual. Render samples mips; assemble reads level 0 only.
     auto createFoamTex = [&](unsigned int& tex) {
         glGenTextures(1, &tex);
         glBindTexture(GL_TEXTURE_2D_ARRAY, tex);
@@ -1689,12 +1747,12 @@ void OceanFftPlanSimulation::dispatchAssembleMaps(float simTime, float deltaTime
     glUniform1f(glGetUniformLocation(assembleProgram_, "uJacobianThreshold"), foam_.jacobianThreshold);
     glUniform1f(glGetUniformLocation(assembleProgram_, "uMinimumCompression"), foam_.minimumCompression);
     glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamAddRate"), foam_.foamAddRate);
-    // Phase 3 P5: two-channel aging + P6 smoothing radius.
+    // Two-channel active/residual lifecycle.
     glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamFreshDecayRate"), foam_.foamFreshDecayRate);
     glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamOldDecayRate"), foam_.foamOldDecayRate);
     glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamAgingTransferRate"), foam_.foamAgingTransferRate);
-    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamSmoothRadius"), foam_.foamSmoothRadius);
-    // Crest-curvature gate (slope second difference, narrows the band).
+    glUniform1f(glGetUniformLocation(assembleProgram_, "uWaveScale"), foam_.waveScale);
+    // Crest-curvature gate (signed negative height Laplacian, in 1/m).
     glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamCurvStart"), foam_.foamCurvStart);
     glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamCurvFull"),  foam_.foamCurvFull);
     glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamCrestGate"), foam_.foamCrestGate);
@@ -1705,26 +1763,26 @@ void OceanFftPlanSimulation::dispatchAssembleMaps(float simTime, float deltaTime
                        GL_WRITE_ONLY, GL_RGBA16F);
     glBindImageTexture(2, slopeDataTex_, 0, GL_TRUE, 0,
                        GL_WRITE_ONLY, GL_RG16F);
-    // Phase 1: ping-pong foam — prev (read) and curr (write) are DIFFERENT
-    // textures, so the cross-texel advection reads are race-free. RGBA16F:
-    // R = foam, G/B = displacement in texels (next frame's increment).
-    glBindImageTexture(3, foamTex_[1 - foamIndex_], 0, GL_TRUE, 0,
+    // foamIndex_ is the current state. Assemble reads it and writes the other
+    // texture; update() flips only after the image stores complete.
+    glBindImageTexture(3, foamTex_[foamIndex_], 0, GL_TRUE, 0,
                        GL_READ_ONLY, GL_RGBA16F);
-    glBindImageTexture(4, foamTex_[foamIndex_], 0, GL_TRUE, 0,
+    glBindImageTexture(4, foamTex_[1 - foamIndex_], 0, GL_TRUE, 0,
                        GL_WRITE_ONLY, GL_RGBA16F);
 
     const int groups = kFftSize / 8;
     for (int c = 0; c < kCascadeCount; ++c) {
         // Per-cascade choppy strength: global multiplier x cascade base.
+        // 有效 λ ≤4.0 防全局 slider 拉满折叠（C2 折叠阈值 ~4.35）；默认
+        // 路径（全局 1.0 × 级联 ≤3.0）零变化。
+        const float effLambdaX = (std::min)(global_.lambdaX * cascades_[c].lambdaX, 4.0f);
+        const float effLambdaZ = (std::min)(global_.lambdaZ * cascades_[c].lambdaZ, 4.0f);
         glUniform1i(glGetUniformLocation(assembleProgram_, "uCascade"), c);
-        glUniform1f(glGetUniformLocation(assembleProgram_, "uLambdaX"),
-                    global_.lambdaX * cascades_[c].lambdaX);
-        glUniform1f(glGetUniformLocation(assembleProgram_, "uLambdaZ"),
-                    global_.lambdaZ * cascades_[c].lambdaZ);
+        glUniform1f(glGetUniformLocation(assembleProgram_, "uLambdaX"), effLambdaX);
+        glUniform1f(glGetUniformLocation(assembleProgram_, "uLambdaZ"), effLambdaZ);
         glUniform1f(glGetUniformLocation(assembleProgram_, "uCascadeSigma"),
                     cascadeSigma_[c]);
-        // Advection texel-size conversion: per-cascade (1 m is 0.5 C0 texels
-        // but 32 C3 texels), so this must sit inside the cascade loop.
+        // Curvature uses physical texel size, so length remains per-cascade.
         glUniform1f(glGetUniformLocation(assembleProgram_, "uPhysicalLength"),
                     cascades_[c].physicalLength);
         // Phase 2 P1: animated hash jitter, scrolled along this cascade's
@@ -1925,14 +1983,14 @@ void OceanFftPlanSimulation::runPhase7Check() {
     std::cout << std::flush;
 }
 
-// Phase 8 acceptance (plan section 45): each cascade must cover a clearly
-// distinct wavelength band. Reads the initial spectrum back once and
-// computes the energy-weighted mean wavenumber per cascade:
+// Phase 8 acceptance (plan section 45): cascades form adjacent wavelength
+// bands with complementary 10% overlap windows. Reads the initial spectrum
+// back once and computes the energy-weighted mean wavenumber per cascade:
 //   k_bar = sum(|H|^2 * k) / sum(|H|^2),  lambda_bar = 2*PI / k_bar
-// Checks: non-empty band (no spectral hole), monotonically increasing
-// wavelength across cascades (distinct scales), adjacent cascades separated
-// by a factor > 2 (design ratio is 4; no duplication / over-amplification),
-// and the mean wavelength inside the cascade's own band [L/8, L].
+// Spectral centroids establish non-empty/ordered/in-band energy. Overlap is
+// checked directly from the raised-cosine weights: sum(w)=1 throughout the
+// covered k range and at most two adjacent cascades are non-zero. A centroid
+// ratio cannot prove overlap and is therefore informational only.
 void OceanFftPlanSimulation::runPhase8Acceptance() {
     if (initialSpectrumTex_ == 0) {
         return;
@@ -1987,7 +2045,8 @@ void OceanFftPlanSimulation::runPhase8Acceptance() {
             + ".." + std::to_string(cascades_[c].maxWavelength) + " m)");
     }
 
-    bool noHoles = true, monotonic = true, separated = true, inBand = true;
+    bool noHoles = true, monotonic = true, inBand = true;
+    double minimumCentroidRatio = std::numeric_limits<double>::infinity();
     for (int c = 0; c < kCascadeCount; ++c) {
         if (energy[c] <= 0.0) {
             noHoles = false;
@@ -1995,13 +2054,9 @@ void OceanFftPlanSimulation::runPhase8Acceptance() {
         if (c > 0 && lambdaBar[c - 1] <= lambdaBar[c]) {
             monotonic = false;   // longer waves must belong to lower cascades
         }
-        // Adjacent bands are strictly adjacent (4x step), so the energy-
-        // weighted mean wavelengths are closer than 4x; the single shared
-        // JONSWAP peaks in C1 and the tail fills C0, giving
-        // lambdaBar_C0 / lambdaBar_C1 ~= 1.7-1.9. Threshold 1.5 still
-        // guarantees the cascades are clearly separated.
-        if (c > 0 && lambdaBar[c - 1] < 1.5 * lambdaBar[c]) {
-            separated = false;
+        if (c > 0 && lambdaBar[c] > 0.0) {
+            minimumCentroidRatio = (std::min)(
+                minimumCentroidRatio, lambdaBar[c - 1] / lambdaBar[c]);
         }
         const double lo = cascades_[c].minWavelength;
         const double hi = cascades_[c].maxWavelength;
@@ -2010,14 +2065,143 @@ void OceanFftPlanSimulation::runPhase8Acceptance() {
         }
     }
 
+    // Validate the complete covered k-domain on a dense logarithmic grid.
+    // Log spacing gives equal attention to C0's kilometre swell and C3's
+    // sub-metre chop despite their very different absolute wavenumbers.
+    constexpr int kPartitionSamples = 65536;
+    constexpr double kPi = 3.14159265358979323846;
+    const double kDomainMin = 2.0 * kPi / cascades_[0].maxWavelength;
+    // C3's final 10% is the intentional outer short-wave fade and has no
+    // neighbour to complement it, so partition-of-unity covers the interior
+    // core through kMax-hHigh rather than that exterior envelope.
+    const double kDomainMax = 0.9 * 2.0 * kPi
+                            / cascades_[kCascadeCount - 1].minWavelength;
+    bool partitionUnity = true;
+    bool overlapBounded = true;
+    double maximumPartitionError = 0.0;
+    int maximumActiveBands = 0;
+    for (int sample = 0; sample <= kPartitionSamples; ++sample) {
+        const double t = static_cast<double>(sample) / kPartitionSamples;
+        const double k = std::exp(std::log(kDomainMin)
+                                + t * (std::log(kDomainMax) - std::log(kDomainMin)));
+        double weightSum = 0.0;
+        int activeCount = 0;
+        int previousActive = -1;
+        for (int c = 0; c < kCascadeCount; ++c) {
+            const double weight = cascadeBandWeightCpu(
+                k, cascades_[c].minWavelength, cascades_[c].maxWavelength);
+            weightSum += weight;
+            if (weight > 1e-7) {
+                if (previousActive >= 0 && c != previousActive + 1) {
+                    overlapBounded = false;
+                }
+                previousActive = c;
+                ++activeCount;
+            }
+        }
+        maximumActiveBands = (std::max)(maximumActiveBands, activeCount);
+        const double error = std::abs(weightSum - 1.0);
+        maximumPartitionError = (std::max)(maximumPartitionError, error);
+        partitionUnity = partitionUnity && error <= 1e-6;
+        overlapBounded = overlapBounded && activeCount <= 2;
+    }
+
     engine::core::Logger::info(
         std::string("OceanFftPlanSimulation phase8: no-spectral-holes ")
         + (noHoles ? "PASS" : "FAIL")
-        + "; distinct-scales(monotonic) " + (monotonic ? "PASS" : "FAIL")
-        + "; no-overlap(ratio>1.5) " + (separated ? "PASS" : "FAIL")
-        + "; peaks-in-band " + (inBand ? "PASS" : "FAIL")
-        + "; no-NaN-Inf " + (nanInf == 0 ? "PASS" : "FAIL"));
+        + "; centroids-monotonic " + (monotonic ? "PASS" : "FAIL")
+        + "; partition-of-unity " + (partitionUnity ? "PASS" : "FAIL")
+        + " (maxError=" + std::to_string(maximumPartitionError) + ")"
+        + "; overlap-window-bounded " + (overlapBounded ? "PASS" : "FAIL")
+        + " (maxActive=" + std::to_string(maximumActiveBands) + ")"
+        + "; centroids-in-band " + (inBand ? "PASS" : "FAIL")
+        + "; no-NaN-Inf " + (nanInf == 0 ? "PASS" : "FAIL")
+        + "; centroid-min-ratio=" + std::to_string(minimumCentroidRatio)
+        + " INFO");
 
+    std::cout << std::flush;
+}
+
+void OceanFftPlanSimulation::runFoamAcceptance() {
+    if (foamTex_[foamIndex_] == 0) {
+        return;
+    }
+    engine::core::Logger::info(
+        "OceanFftPlanSimulation: foam active/residual GPU acceptance begin.");
+
+    const size_t count = static_cast<size_t>(kFftSize) * kFftSize * 4;
+    std::vector<float> px(count, 0.0f);
+    size_t totalActive = 0;
+    size_t totalResidual = 0;
+    size_t totalNanInf = 0;
+    double totalActiveEnergy = 0.0;
+    double totalResidualEnergy = 0.0;
+    double totalBreakerOverlap = 0.0;
+
+    for (int c = 0; c < kCascadeCount; ++c) {
+        glGetTextureSubImage(foamTex_[foamIndex_], 0, 0, 0, c,
+                             kFftSize, kFftSize, 1,
+                             GL_RGBA, GL_FLOAT,
+                             static_cast<GLsizei>(count * sizeof(float)),
+                             px.data());
+
+        size_t active = 0;
+        size_t residual = 0;
+        size_t nanInf = 0;
+        double activeEnergy = 0.0;
+        double residualEnergy = 0.0;
+        double breakerOverlap = 0.0;
+        float activeMax = 0.0f;
+        float residualMax = 0.0f;
+        for (size_t i = 0; i < count; i += 4) {
+            const float activeValue = px[i + 0];
+            const float jacobian = px[i + 1];
+            const float breaker = px[i + 2];
+            const float residualValue = px[i + 3];
+            if (!std::isfinite(activeValue) || !std::isfinite(jacobian)
+                || !std::isfinite(breaker) || !std::isfinite(residualValue)) {
+                ++nanInf;
+                continue;
+            }
+            if (activeValue > 1e-4f) {
+                ++active;
+            }
+            if (residualValue > 1e-4f) {
+                ++residual;
+            }
+            activeEnergy += activeValue;
+            residualEnergy += residualValue;
+            breakerOverlap += (std::min)(activeValue, breaker);
+            activeMax = (std::max)(activeMax, activeValue);
+            residualMax = (std::max)(residualMax, residualValue);
+        }
+        totalActive += active;
+        totalResidual += residual;
+        totalNanInf += nanInf;
+        totalActiveEnergy += activeEnergy;
+        totalResidualEnergy += residualEnergy;
+        totalBreakerOverlap += breakerOverlap;
+        engine::core::Logger::info(
+            "OceanFftPlanSimulation foam cascade " + std::to_string(c)
+            + ": active=" + std::to_string(active)
+            + " residual=" + std::to_string(residual)
+            + " activeMax=" + std::to_string(activeMax)
+            + " residualMax=" + std::to_string(residualMax)
+            + " breakerOverlap="
+            + std::to_string(breakerOverlap / (std::max)(activeEnergy, 1e-12))
+            + " nanInf=" + std::to_string(nanInf));
+    }
+
+    const bool activePresent = totalActive > 0 && totalActiveEnergy > 0.0;
+    const bool residualPresent = totalResidual > 0 && totalResidualEnergy > 0.0;
+    engine::core::Logger::info(
+        std::string("OceanFftPlanSimulation foam GPU: active-present ")
+        + (activePresent ? "PASS" : "FAIL")
+        + "; residual-present " + (residualPresent ? "PASS" : "FAIL")
+        + "; no-NaN-Inf " + (totalNanInf == 0 ? "PASS" : "FAIL")
+        + "; active-breaker-overlap="
+        + std::to_string(totalBreakerOverlap / (std::max)(totalActiveEnergy, 1e-12))
+        + " INFO");
     std::cout << std::flush;
 }
 
@@ -2377,7 +2561,6 @@ std::vector<std::string> OceanFftPlanSimulation::resourceReport() const {
     report.push_back("SSBOs: params(8x32B) global cascade foam render");
     report.push_back(spectrumDirty_ ? "spectrumDirty: true" : "spectrumDirty: false");
     report.push_back(resourceDirty_ ? "resourceDirty: true" : "resourceDirty: false");
-    report.push_back("foamPrewarmRemaining: " + std::to_string(foamPrewarmRemaining_));
     return report;
 }
 

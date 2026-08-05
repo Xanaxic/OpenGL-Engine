@@ -10,6 +10,10 @@ namespace engine::renderer {
 class RenderContext;
 }
 
+namespace engine::core {
+class Input;
+}
+
 namespace engine::runtime {
 
 struct SceneNodeInfo {
@@ -69,6 +73,8 @@ public:
     virtual const char* getName() const = 0;
     virtual void onAttach() = 0;
     virtual void onDetach() = 0;
+    virtual void onInput(const engine::core::Input& /*input*/, float /*deltaTime*/) {}
+    virtual bool capturesSceneCamera() const { return false; }
     virtual void onUpdate(float deltaTime) = 0;
     virtual void onRender(engine::renderer::RenderContext& context) = 0;
     virtual void onResize(int width, int height) = 0;

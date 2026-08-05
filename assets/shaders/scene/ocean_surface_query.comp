@@ -1,0 +1,74 @@
+#version 460 core
+
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2DArray uDisplacementFoam;
+layout(binding = 1) uniform sampler2DArray uSlopeData;
+
+uniform float uCascadeLength[4];
+uniform float uDisplacementWeight[4];
+uniform float uSlopeWeight[4];
+uniform int uCascadeEnabled[4];
+uniform float uWaveScale;
+
+layout(std430, binding = 0) readonly buffer ProbeInput {
+    vec4 uProbeWorld[];
+};
+
+struct ProbeResult {
+    vec4 surface;
+    vec4 normal;
+};
+
+layout(std430, binding = 1) writeonly buffer ProbeOutput {
+    ProbeResult uResult[];
+};
+
+struct SurfaceField {
+    vec3 displacement;
+    vec2 slope;
+};
+
+SurfaceField sampleSurface(vec2 restXZ) {
+    SurfaceField field;
+    field.displacement = vec3(0.0);
+    field.slope = vec2(0.0);
+    for (int c = 0; c < 4; ++c) {
+        if (uCascadeEnabled[c] == 0) {
+            continue;
+        }
+        const vec2 uv = restXZ / max(uCascadeLength[c], 1e-4);
+        field.displacement += uDisplacementWeight[c]
+                            * textureLod(uDisplacementFoam, vec3(uv, float(c)), 0.0).xyz;
+        field.slope += uSlopeWeight[c]
+                     * textureLod(uSlopeData, vec3(uv, float(c)), 0.0).rg;
+    }
+    field.displacement *= uWaveScale;
+    field.slope *= uWaveScale;
+    return field;
+}
+
+void main() {
+    const uint index = gl_GlobalInvocationID.x;
+    if (index >= 9u) {
+        return;
+    }
+
+    const vec2 worldXZ = uProbeWorld[index].xz;
+    vec2 restXZ = worldXZ;
+    // Invert the same choppy map used by the ocean vertex shader. Three
+    // corrections are sufficient at the authored lambda range and avoid the
+    // obvious world/rest mismatch that makes floating objects lag crests.
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        const SurfaceField estimate = sampleSurface(restXZ);
+        restXZ = worldXZ - estimate.displacement.xz;
+    }
+
+    const SurfaceField field = sampleSurface(restXZ);
+    const vec3 surface = vec3(restXZ.x + field.displacement.x,
+                              field.displacement.y,
+                              restXZ.y + field.displacement.z);
+    const vec3 normal = normalize(vec3(-field.slope.x, 1.0, -field.slope.y));
+    uResult[index].surface = vec4(surface, 1.0);
+    uResult[index].normal = vec4(normal, 0.0);
+}

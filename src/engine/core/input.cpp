@@ -23,6 +23,10 @@ ImGuiKey toImGuiKey(const int glfwKey) {
             return ImGuiKey_S;
         case GLFW_KEY_D:
             return ImGuiKey_D;
+        case GLFW_KEY_C:
+            return ImGuiKey_C;
+        case GLFW_KEY_R:
+            return ImGuiKey_R;
         case GLFW_KEY_SPACE:
             return ImGuiKey_Space;
         case GLFW_KEY_LEFT_CONTROL:

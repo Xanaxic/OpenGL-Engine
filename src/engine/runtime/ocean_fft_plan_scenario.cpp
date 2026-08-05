@@ -1,6 +1,8 @@
 #include "engine/runtime/ocean_fft_plan_scenario.h"
 
 #include "engine/asset/asset_manager.h"
+#include "engine/core/input.h"
+#include "engine/core/logger.h"
 #include "engine/renderer/framebuffer.h"
 #include "engine/renderer/render_context.h"
 #include "engine/scene/ocean_fft_plan_content.h"
@@ -8,7 +10,25 @@
 #include "camera.h"
 
 #include <glad/glad.h>
+#include <GLFW/glfw3.h>
 #include <glm/gtc/matrix_transform.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdlib>
+#include <iomanip>
+#include <sstream>
+
+namespace {
+
+std::string formatNumber(const float value, const int precision = 2) {
+    std::ostringstream stream;
+    stream << std::fixed << std::setprecision(precision) << value;
+    return stream.str();
+}
+
+}  // namespace
 
 namespace engine::runtime {
 
@@ -22,7 +42,13 @@ const char* OceanFftPlanScenario::getName() const {
 
 void OceanFftPlanScenario::onAttach() {
     time_       = 0.0f;
+    lastDeltaTime_ = 0.0f;
     firstFrame_ = true;
+    boatControlEnabled_ = true;
+    previousResetKey_ = false;
+    previousCameraKey_ = false;
+    chaseHeading_ = glm::vec3(0.0f, 0.0f, -1.0f);
+    boatWaveSettleFrames_ = 0;
     environmentState_.forceRecalculate();
     environmentState_.enableHdr    = true;
     environmentState_.enableBloom  = true;
@@ -35,7 +61,12 @@ void OceanFftPlanScenario::onAttach() {
     environmentState_.forceRecalculate();
 
     oceanContent_.initialize(assetManager_);
+    oceanFft_.foamParams().waveScale = waveScale_;
     oceanFft_.initialize();
+    surfaceQuery_.initialize();
+    boat_.initialize(assetManager_);
+    sceneNodes_ = oceanContent_.sceneNodes();
+    sceneNodes_.push_back({20, "Playtest Boat", "5 m FFT-buoyancy test craft", false});
     environmentRenderer_.initialize(width_, height_);
     sunRenderer_.initialize(width_, height_);
     hdrSceneBuffer_.initialize(width_, height_);
@@ -49,15 +80,110 @@ void OceanFftPlanScenario::onDetach() {
     hdrSceneBuffer_.shutdown();
     sunRenderer_.shutdown();
     environmentRenderer_.shutdown();
+    surfaceQuery_.shutdown();
+    boat_.shutdown();
     oceanFft_.shutdown();
     oceanContent_.shutdown();
+    sceneNodes_.clear();
+}
+
+void OceanFftPlanScenario::onInput(const engine::core::Input& input, const float /*deltaTime*/) {
+    const bool cameraKey = input.isKeyDown(GLFW_KEY_C);
+    if (cameraKey && !previousCameraKey_) {
+        boatControlEnabled_ = !boatControlEnabled_;
+        firstFrame_ = boatControlEnabled_;
+    }
+    previousCameraKey_ = cameraKey;
+
+    const bool resetKey = input.isKeyDown(GLFW_KEY_R);
+    if (resetKey && !previousResetKey_) {
+        const auto& samples = surfaceQuery_.samples();
+        boat_.reset(surfaceQuery_.hasValidSamples() ? samples[4].height : 0.0f, true);
+        chaseHeading_ = boat_.forward();
+        chaseHeading_.y = 0.0f;
+        chaseHeading_ = glm::normalize(chaseHeading_);
+        firstFrame_ = boatControlEnabled_;
+    }
+    previousResetKey_ = resetKey;
+
+    if (!boatControlEnabled_) {
+        boat_.setControl(0.0f, 0.0f);
+        return;
+    }
+    const float throttle = (input.isKeyDown(GLFW_KEY_W) ? 1.0f : 0.0f)
+                         - (input.isKeyDown(GLFW_KEY_S) ? 1.0f : 0.0f);
+    const float rudder = (input.isKeyDown(GLFW_KEY_D) ? 1.0f : 0.0f)
+                       - (input.isKeyDown(GLFW_KEY_A) ? 1.0f : 0.0f);
+    boat_.setControl(throttle, rudder);
+}
+
+bool OceanFftPlanScenario::capturesSceneCamera() const {
+    return boatControlEnabled_;
 }
 
 void OceanFftPlanScenario::onUpdate(const float deltaTime) {
+    lastDeltaTime_ = deltaTime;
     time_ += deltaTime;
     environmentState_.update(deltaTime);
     oceanContent_.update(deltaTime);
     oceanFft_.update(time_, deltaTime);
+
+    std::array<float, 4> lengths{};
+    std::array<float, 4> displacementWeights{};
+    std::array<float, 4> slopeWeights{};
+    std::array<int, 4> enabled{};
+    for (int i = 0; i < 4; ++i) {
+        const auto& cascade = oceanFft_.cascadeParams(i);
+        lengths[i] = cascade.physicalLength;
+        displacementWeights[i] = cascade.displacementWeight;
+        slopeWeights[i] = cascade.slopeWeight;
+        enabled[i] = oceanContent_.cascadeEnabled[i] ? 1 : 0;
+    }
+    surfaceQuery_.update(time_,
+                         oceanFft_.displacementFoamTexture(),
+                         oceanFft_.slopeDataTexture(),
+                         lengths,
+                         displacementWeights,
+                         slopeWeights,
+                         enabled,
+                         waveScale_,
+                         boat_.probeWorldPositions());
+    if (boatWaveSettleFrames_ > 0 && surfaceQuery_.hasValidSamples()) {
+        // Wave Scale is a discontinuous render-time amplitude edit. Hold the
+        // boat on successive asynchronous query results until both GPU slots
+        // contain the new scale; otherwise the old pose is suddenly metres
+        // below the new surface and receives a false capsize impulse.
+        boat_.reset(surfaceQuery_.samples()[4].height, true);
+        --boatWaveSettleFrames_;
+    } else {
+        boat_.update(deltaTime, surfaceQuery_.samples(), surfaceQuery_.hasValidSamples());
+    }
+
+    static const bool boatDiagnostics =
+        std::getenv("OPENGL_ENGINE_BOAT_DIAGNOSTICS") != nullptr;
+    static bool boatDiagnosticsComplete = false;
+    static float boatDiagnosticsAge = 0.0f;
+    if (boatDiagnostics && !boatDiagnosticsComplete && surfaceQuery_.hasValidSamples()) {
+        boatDiagnosticsAge += std::max(deltaTime, 0.0f);
+        if (boatDiagnosticsAge >= 5.0f) {
+            boatDiagnosticsComplete = true;
+            const auto& telemetry = boat_.telemetry();
+            const glm::vec3 position = boat_.transform().translation;
+            const bool finite = std::isfinite(position.x) && std::isfinite(position.y)
+                             && std::isfinite(position.z)
+                             && std::isfinite(telemetry.speed)
+                             && std::isfinite(telemetry.rollDegrees)
+                             && std::isfinite(telemetry.pitchDegrees);
+            engine::core::Logger::info(
+                std::string("OceanBoat GPU/physics: finite ") + (finite ? "PASS" : "FAIL")
+                + "; position=" + formatNumber(position.x) + ","
+                + formatNumber(position.y) + "," + formatNumber(position.z)
+                + "; speed=" + formatNumber(telemetry.speed)
+                + "; roll=" + formatNumber(telemetry.rollDegrees)
+                + "; pitch=" + formatNumber(telemetry.pitchDegrees)
+                + "; wetProbes=" + std::to_string(telemetry.submergedProbes));
+        }
+    }
 }
 void OceanFftPlanScenario::onRender(engine::renderer::RenderContext& context) {
     auto* camera = context.camera();
@@ -65,11 +191,41 @@ void OceanFftPlanScenario::onRender(engine::renderer::RenderContext& context) {
         return;
     }
 
-    if (firstFrame_) {
+    if (boatControlEnabled_) {
+        const glm::vec3 worldUp(0.0f, 1.0f, 0.0f);
+        const glm::vec3 boatPosition = boat_.transform().translation;
+        glm::vec3 horizontalForward = boat_.forward();
+        horizontalForward.y = 0.0f;
+        const float horizontalLength = glm::length(horizontalForward);
+        const float uprightness = glm::dot(boat_.up(), worldUp);
+        // During a capsize the local bow direction can flip by 180 degrees.
+        // Freeze the last trustworthy heading so the camera does not jump to
+        // the other side and make residual momentum look like reverse drive.
+        if (uprightness > 0.25f && horizontalLength > 0.15f) {
+            const glm::vec3 desiredHeading = horizontalForward / horizontalLength;
+            const float headingFollow =
+                1.0f - std::exp(-8.0f * std::max(lastDeltaTime_, 0.0f));
+            chaseHeading_ = glm::normalize(
+                glm::mix(chaseHeading_, desiredHeading, headingFollow));
+        }
+        const glm::vec3 desiredPosition = boatPosition - chaseHeading_ * 5.2f + worldUp * 2.1f;
+        if (firstFrame_) {
+            camera->Position = desiredPosition;
+        } else {
+            const float follow = 1.0f - std::exp(-6.5f * std::max(lastDeltaTime_, 0.0f));
+            camera->Position = glm::mix(camera->Position, desiredPosition, follow);
+        }
+        const glm::vec3 lookTarget = boatPosition + chaseHeading_ * 1.15f + worldUp * 0.18f;
+        const glm::vec3 lookDirection = glm::normalize(lookTarget - camera->Position);
+        camera->Yaw = glm::degrees(std::atan2(lookDirection.z, lookDirection.x));
+        camera->Pitch = glm::degrees(std::asin(std::clamp(lookDirection.y, -1.0f, 1.0f)));
+        camera->ProcessMouseMovement(0.0f, 0.0f);
+        firstFrame_ = false;
+    } else if (firstFrame_) {
         camera->Position = glm::vec3(0.0f, 18.0f, 60.0f);
-        camera->Yaw      = -90.0f;
-        camera->Pitch    = -18.0f;
-        camera->ProcessMouseMovement(0.0f, 0.0f); // triggers updateCameraVectors
+        camera->Yaw = -90.0f;
+        camera->Pitch = -18.0f;
+        camera->ProcessMouseMovement(0.0f, 0.0f);
         firstFrame_ = false;
     }
 
@@ -176,6 +332,11 @@ void OceanFftPlanScenario::onRender(engine::renderer::RenderContext& context) {
     glEnable(GL_DEPTH_TEST);
 
     oceanContent_.renderOcean();
+    boat_.render(view,
+                 proj,
+                 camera->Position,
+                 environmentState_.sunDirection,
+                 environmentState_.sunColor * environmentState_.sunIntensity);
 
     engine::renderer::Framebuffer::bindDefault();
 
@@ -198,10 +359,30 @@ void OceanFftPlanScenario::onResize(const int width, const int height) {
 }
 
 const std::vector<SceneNodeInfo>& OceanFftPlanScenario::sceneNodes() const {
-    return oceanContent_.sceneNodes();
+    return sceneNodes_;
 }
 
 std::vector<InspectorEntry> OceanFftPlanScenario::inspectorData(const int nodeId) const {
+    if (nodeId == 20) {
+        const auto& telemetry = boat_.telemetry();
+        return {
+            {"Type", "5 m distributed-buoyancy playtest boat"},
+            {"Controls", boatControlEnabled_ ? "W/S throttle, A/D rudder, R reset, C free camera"
+                                             : "C: return to boat control"},
+            {"Speed", formatNumber(telemetry.speed) + " m/s"},
+            {"Roll", formatNumber(telemetry.rollDegrees, 1) + " deg"},
+            {"Pitch", formatNumber(telemetry.pitchDegrees, 1) + " deg"},
+            {"Vertical speed", formatNumber(telemetry.verticalSpeed) + " m/s"},
+            {"Wet probes", std::to_string(telemetry.submergedProbes) + " / 9"},
+            {"Impact", formatNumber(telemetry.impact)},
+            {"Airborne", formatNumber(100.0f * telemetry.airborneFraction, 1) + "%"},
+            {"Uprightness", formatNumber(telemetry.uprightness, 2)},
+            {"Drive state", telemetry.capsized ? "CAPSIZED - engine off, press R"
+                                                : "propulsion available"},
+            {"FFT query", surfaceQuery_.hasValidSamples() ? "asynchronous GPU samples valid"
+                                                          : "warming up"},
+        };
+    }
     std::vector<InspectorEntry> entries = oceanContent_.inspectorData(nodeId);
     if (nodeId == 10) {
         // Append the FFT simulation resource report (plan Phase 1 acceptance:
@@ -226,6 +407,12 @@ bool OceanFftPlanScenario::setNodeTransform(int /*nodeId*/, const engine::scene:
 }
 
 void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const {
+    builder.addToggle("boat_control", "Boat Control / Chase Camera (C)", boatControlEnabled_);
+    builder.addToggle("boat_reset", "Reset Boat (R)", false);
+    builder.addSliderFloat("boat_buoyancy", "Boat Buoyancy", boat_.buoyancyScale, 0.5f, 1.8f);
+    builder.addSliderFloat("boat_damping", "Boat Water Damping", boat_.waterDamping, 100.0f, 900.0f);
+    builder.addSliderFloat("boat_thrust", "Boat Max Thrust", boat_.maxThrust, 1000.0f, 10000.0f);
+    builder.addSliderFloat("boat_stability", "Boat Ballast Stability", boat_.stability, 0.0f, 2.5f);
     builder.addToggle("animate_time",  "Animate Time",  environmentState_.animateTime);
     builder.addSliderFloat("time_scale",    "Time Scale",    environmentState_.timeScale,    0.0f, 0.1f);
     builder.addSliderFloat("sun_intensity", "Sun Intensity", environmentState_.sunIntensity, 0.1f, 4.0f);
@@ -240,11 +427,11 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
     // (plan section 24.1: wind/fetch/scale require a rebuild). s=7 is a
     // 9-bft storm (Hs ~ 9 m) with heavy whitecaps.
     builder.addSliderFloat("sea_state", "Sea State 0-10", oceanFft_.seaState(), 0.0f, 10.0f);
-    // Wave Scale (stylized amplitude, research option C): linear height
-    // multiplier on the spectrum amplitude, Sea-of-Thieves style. Storm +
-    // Wave Scale 1.5-2.0 reaches the dramatic 13-18 m seas.
-    builder.addSliderFloat("wave_scale", "Wave Scale", oceanFft_.globalParams().globalAmplitude,
-                           0.5f, 3.0f);
+    // Wave Scale (stylized amplitude, research option C): render-time
+    // displacement scaling (Phase 2 dramatization A) — the geometry is
+    // scaled in the surface shaders each frame, so no spectrum rebuild.
+    // Storm + Wave Scale 1.5-2.0 reaches the dramatic 13-18 m seas.
+    builder.addSliderFloat("wave_scale", "Wave Scale", waveScale_, 0.5f, 3.0f);
 
     // --- Swell band controls ---
     // Live-tuning of the low-frequency secondary spectrum (intensity /
@@ -300,9 +487,9 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
     builder.addSliderFloat("transmission",     "Crest Transmission", oceanContent_.transmissionStrength, 0.0f, 5.0f);
     builder.addSliderFloat("wave_peak",        "Wave Peak Scatter", oceanContent_.wavePeakStrength,   0.0f, 4.0f);
     builder.addSliderFloat("foam_strength",    "Foam Strength",    oceanContent_.foamStrength,        0.0f, 2.0f);
-    // Phase 3 P5/P6/P8: aging balance, smoothing and micro-grain tuning.
-    // Aging traps: transfer must stay < old decay (else gray dominates);
-    // a too-small old decay only shows after ~3/oldDecay seconds of gray.
+    // Active/residual aging balance and micro-grain tuning.
+    // Transfer controls visible residual density; old decay controls its
+    // lifetime independently of the active breaker.
     // Foam-band width (user-approved A): threshold = how deep the
     // compression must be (0.85 = >15% compression, narrow crest core;
     // 1.0 = any compression, wide band); crest gate = how high on the wave
@@ -312,7 +499,6 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
     builder.addSliderFloat("foam_fresh_decay",    "Foam Fresh Decay",   oceanFft_.foamParams().foamFreshDecayRate, 2.0f, 10.0f);
     builder.addSliderFloat("foam_old_decay",      "Foam Old Decay",     oceanFft_.foamParams().foamOldDecayRate, 0.3f, 3.0f);
     builder.addSliderFloat("foam_aging_transfer", "Foam Aging Transfer", oceanFft_.foamParams().foamAgingTransferRate, 0.1f, 2.0f);
-    builder.addSliderFloat("foam_smooth",         "Foam Smooth (texels)", oceanFft_.foamParams().foamSmoothRadius, 0.0f, 3.0f);
     builder.addSliderFloat("foam_old_tint",       "Foam Old Tint",     oceanContent_.foamOldColorScale, 0.2f, 1.0f);
     builder.addSliderFloat("foam_grain",          "Foam Grain",        oceanContent_.foamNormalStrength, 0.0f, 1.0f);
     builder.addChoice(
@@ -329,15 +515,40 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
 }
 
 void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& change) {
-    if (change.id == "animate_time") {
+    if (change.id == "boat_control") {
+        boatControlEnabled_ = change.boolValue;
+        firstFrame_ = boatControlEnabled_;
+        if (!boatControlEnabled_) {
+            boat_.setControl(0.0f, 0.0f);
+        }
+    } else if (change.id == "boat_reset") {
+        const auto& samples = surfaceQuery_.samples();
+        boat_.reset(surfaceQuery_.hasValidSamples() ? samples[4].height : 0.0f, true);
+        chaseHeading_ = boat_.forward();
+        chaseHeading_.y = 0.0f;
+        chaseHeading_ = glm::normalize(chaseHeading_);
+        firstFrame_ = boatControlEnabled_;
+    } else if (change.id == "boat_buoyancy") {
+        boat_.buoyancyScale = change.floatValue;
+    } else if (change.id == "boat_damping") {
+        boat_.waterDamping = change.floatValue;
+    } else if (change.id == "boat_thrust") {
+        boat_.maxThrust = change.floatValue;
+    } else if (change.id == "boat_stability") {
+        boat_.stability = change.floatValue;
+    } else if (change.id == "animate_time") {
         environmentState_.animateTime = change.boolValue;
     } else if (change.id == "sea_state") {
         oceanFft_.setSeaState(change.floatValue);
     } else if (change.id == "wave_scale") {
-        // Amplitude multiplier is baked into the spectrum (spectrum.comp
-        // reads uGlobalAmplitude at rebuild time), so it needs a rebuild.
-        oceanFft_.globalParams().globalAmplitude = change.floatValue;
-        oceanFft_.markSpectrumDirty();
+        // Render-time displacement scaling (Phase 2 dramatization A): the
+        // shaders scale geometry + normals by uDisplacementScale each frame;
+        // the spectrum (and its sigma calibration, which relies on
+        // globalAmplitude == 1.0) is NOT rebuilt.
+        waveScale_ = change.floatValue;
+        oceanContent_.displacementScale = change.floatValue;
+        oceanFft_.foamParams().waveScale = change.floatValue;
+        boatWaveSettleFrames_ = 8;
     } else if (change.id == "swell_intensity") {
         // Intensity feeds directly from the slider (do NOT read the old
         // value first); setSwellParams clamps and marks the spectrum dirty.
@@ -415,8 +626,6 @@ void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& chang
         oceanFft_.foamParams().foamOldDecayRate = change.floatValue;
     } else if (change.id == "foam_aging_transfer") {
         oceanFft_.foamParams().foamAgingTransferRate = change.floatValue;
-    } else if (change.id == "foam_smooth") {
-        oceanFft_.foamParams().foamSmoothRadius = change.floatValue;
     } else if (change.id == "foam_old_tint") {
         oceanContent_.foamOldColorScale = change.floatValue;
     } else if (change.id == "foam_grain") {

@@ -163,6 +163,9 @@ float shortWavesFade(float kLength) {
 float cascadeBandWeight(float kLength, float kMin, float kMax) {
     const float hLow  = 0.1 * kMin;   // shared with cascade c-1's high edge
     const float hHigh = 0.1 * kMax;   // shared with cascade c+1's low edge
+    if (kLength < kMin - hLow || kLength > kMax) {
+        return 0.0;
+    }
     float w = 0.0;
     if (kLength >= kMin - hLow && kLength < kMin) {
         const float t = (kLength - (kMin - hLow)) / max(hLow, 1e-6);

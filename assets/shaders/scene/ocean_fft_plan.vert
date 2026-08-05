@@ -26,6 +26,7 @@ uniform vec3 uCameraPos;
 uniform sampler2DArray uDisplacementFoam;   // layer c: (Dx, Dy, Dz, foam)
 uniform float uCascadeLength[4];            // L_c (m) per cascade
 uniform float uCascadeWeight[4];            // displacement weights
+uniform float uDisplacementScale;           // render-time height scale (wave scale)
 uniform float uDispFadeStart[4];
 uniform float uDispFadeEnd[4];
 uniform int   uCascadeEnabled[4];           // per-cascade switch
@@ -48,6 +49,10 @@ uniform vec2  uDebugDir;
 uniform float uTime;
 
 out vec3 vWorldPos;
+// Exact morphed material/rest coordinate used to sample every FFT field in
+// the fragment shader. Passing it explicitly avoids trying to invert four
+// different choppy-displacement maps from the final displaced position.
+out vec2 vRestXZ;
 flat out float vLodLevel;
 
 const float kTexelCount = 1024.0;   // FFT_SIZE = 1024
@@ -86,7 +91,10 @@ vec3 sampleDisplacement(vec2 worldXZ) {
         const float aDisp = 1.0 - smoothstep(uDispFadeStart[c], uDispFadeEnd[c], dist);
         disp += uCascadeWeight[c] * aDisp * d.xyz;
     }
-    return disp;
+    // Wave Scale: render-time displacement scaling (Dx/Dy/Dz together), so
+    // the geometry amplitude follows the slider without rebuilding the
+    // spectrum (which previously over-amplified slope + foam too).
+    return disp * uDisplacementScale;
 }
 
 // Debug travelling sine wave on the XZ plane.
@@ -133,6 +141,7 @@ void main() {
 
     const vec3 worldPos = vec3(worldXZ.x + disp.x, disp.y, worldXZ.y + disp.z);
     vWorldPos = worldPos;
+    vRestXZ = worldXZ;
     vLodLevel = aTileSizeLevel.y;
     gl_Position = uProjection * uView * vec4(worldPos, 1.0);
 }

@@ -47,6 +47,36 @@
 4. **提交状态**：本次提交后，工作树应只有 `?? .omo/`（git-ignored）。
 5. **模型路由修复**（非本项目代码，但影响继续开发）：`~/.config/opencode/opencode.json` 已加顶层 `"model": "opencode-go/deepseek-v4-flash"` + 全部 agent 显式指定，subagent 不再落到国外模型。换机器如遇同样问题照此修改。
 
+### Phase 2（ocean-dramatization，已完成）
+
+上一版"下一步"里的方向，本次已实施 A/B/C/D 四项：
+
+- **A. wave scale 语义修复**（治着色崩根因）：`wave_scale` 从"频谱振幅倍率"改为 **render-time 位移缩放**——`uDisplacementScale` uniform 在顶点/片元采样后乘，斜率跟随几何，泡沫不缩放；`uGlobalAmplitude` 冻结 1.0，滑块不再改写它（sigma 门禁 target `lastHs/4 × globalAmplitude` 依赖其 = 1.0）。
+- **B. 能量重配**：`kCascadeScaleWeight` {1.1, 1.0, 1.4, 2.2} → **{1.29, 1.01, 0.65, 0.57}**（门禁按 m0 加权 `sigmaTotal = sqrt(Σ w_c²·m0_c)` 校验，非简单 Σw²；计划的 {1.8, 1.4, 0.9, 0.8} 实测 relErr +0.634 失败，最终权重 = 原值 × 0.718 m0 加权归一化，实测 relErr ≈ +0.006；lambdaBar 不变，绝对浪高降 ~28% 由 render-time wave scale 补偿）。
+- **C. 谱形游戏化**：默认涌浪波长 700→300 m（fetch 8.88e6→2.47e6 m / ≈8880→≈2470 km，ω_p≈0.4533）；主谱 gamma 3.3→5、次级谱 gamma 6→7；主谱 swell ξ 0.2→0.4（陡度 ×2.3，浪墙感）。
+- **D. 泡沫配合**：`kFoamWeights` C0 0.4→0.6、C1 0.15→0.3（白浪花衬托浪墙）。
+
+**新 lambdaBar 断言**：`lambdaBar_C0 ∈ (256, 400)`（预期 ≈290-310），**显式取代** Phase 1 的 `>400` 断言——旧断言在新默认（300 m 涌浪峰入 C0）下必 FAIL。新失败矩阵：<256 → inBand 失败 → 涌浪峰被挤出 C0 → 波长回调 400 m 重跑。
+
+### Phase 3（ocean-hydrodynamics，泡沫激活，进行中）
+
+本阶段把泡沫载体移到正确的短波级联，并修正泡沫阈值方向（Metis 审查纠正——之前草案方向反了）：
+
+- **泡沫载体 C3/C2**：泡沫物理前提 J=(1+λDxx)(1+λDzz)−λ²Dxz² 只在短波（k 大）上成立；C0/C1 长波 k 太小**永不压缩**。`kCascadeScaleWeight` {1.29, 1.01, 0.65, 0.57} → **{1.0, 0.9, 1.1, 1.4}**（m0 份额 {7.9, 80.1, 11.5, 0.6}%，C1 主导不可升；C3 权重 1.4 → σ_C3 ≈ 0.138 打开 seaGate → 默认海况即出碎闪泡沫）；`kLambdaBase` {1.3, 1.2, 1.7, 1.5} → **{1.3, 1.6, 2.0, 1.8}**（C3 为泡沫主载体）；`kFoamWeights` {0.6, 0.3, 0.9, 0.8} → **{0.4, 0.3, 1.0, 1.0}**（C3/C2 为物理可压缩载体；C0/C1 永不压缩）。
+- **阈值方向（提高非降低）**：`jacobianThreshold` 0.55 → **0.8**（compression=(thr−J)/thr，阈值越高弱压缩越易出泡沫，0.8 在滑块 [0.5, 1.0] 内）；`foamCrestGate` 0.4 → **0.25**（加宽垂直泡沫带）。
+- **泡沫数学证明验收**（替代截图门禁）：从运行日志 phase7 读 per-cascade max Dxx/Dzz/Dxz，计算 `J_min_C3 = (1−λ·Dxx)(1−λ·Dzz)−λ²·Dxz²`（λ_C3 = 1.8），断言 **J_min_C3 < 0.8** 即泡沫确实产生；同时记录 J_min_C2（部分压缩）与 J_min_C1/C0（≥0.9，无泡沫）。默认态泡沫截图仅信息性，不做门禁。
+
+### Phase 3.5（ocean-crest-foam，大浪卷泡沫激活，目标态）
+
+**目标**：风暴态下 C1 大浪卷（64-256 m）出现可见白沫，修掉"C1 泡沫 = 0.0000"根因（四重因素压死：长波不陡挤不出压缩、压缩三次方急剧缩小、曲率关卡关掉长浪、wave scale 对泡沫零贡献）。修复四管齐下，数值全部 Python 预验证 + Metis 审查：
+
+- **C1/C2 choppy lambda 提陡**：`kLambdaBase` {1.3, 1.6, 2.0, 1.8} → **{1.3, 2.8, 3.0, 1.8}**。C1 J_min 0.696→0.482、comp 13%→40%；C2 0.414→0.158、comp 48%→80%。长波压缩达阈值，泡沫载体从 C3/C2 扩展到 C1 大浪卷。C0 1.3、C3 1.8 保持。
+- **有效 λ clamp（MUST-FIX）**：全局 slider × 级联 lambda 处 `effLambda = min(global · cascade, 4.0)`（lambdaX/Z 同理），防用户拉满全局 2.0 时 C2 有效 λ = 6.0 折叠（λ·Dxx = 1.31，C2 折叠阈值 ≈ 4.35）；默认路径（全局 1.0）零变化。
+- **泡沫激活**：`foamAddRate` 6 → **20**（积累速率线性提升）；`foamCurvStart` 0.02 → **0.005**（C1 curvNorm ≈ 0.03 过关卡，curvMask 0.043→0.17，4× 开启）；compression **三次方→平方**（唯一 shader 改动，泡沫带更宽；单独不生效，依赖 λ 提陡）。
+- **C3 饱和补偿（MUST-FIX）**：`kFoamWeights` {0.4, 0.3, 1.0, 1.0} → **{0.4, 0.3, 1.0, 0.6}**：addRate 20 时 C3 T* = 6.25 饱和，降权防泡沫带过宽"海面全白"。
+- **验收数学（保守 curvMask = 0.17）**：从 phase7 日志（ss2）读 C1 的 Dxx/Dzz/Dxz，算 `T*_C1 = 0.3125 · 20 · S · 0.17 · crest(1) · sea(1)`，断言 **T*_C1 > 0.2**（max-Dxx texel）；ss10 振幅比 ss2 大 1.294×，T*_C1 只会更高。**宽度标准**：泡沫沿 crest ≥ 2 个 C1 texel（≥ 4 m），防"crest-tip 细丝不可见"。风暴态泡沫截图仅信息性，留用户交互确认（与 Phase 3 相同先例）。
+- **零改动**：权重（kCascadeScaleWeight）、光照/网格/LOD、Gerstner、频谱全不动，sigma 门禁 relErr < 25% 自动保持有效（频谱不变）。
+
 ## 四、运行/验证速查
 
 - 运行：`build\bin\OpenGLEngine.exe`（默认场景即 "Ocean FFT (Plan)"）。

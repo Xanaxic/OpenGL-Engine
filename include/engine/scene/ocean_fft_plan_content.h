@@ -106,19 +106,23 @@ public:
     glm::vec3 bubbleColor     = glm::vec3(0.8f, 0.9f, 1.0f);
     glm::vec3 waterScatterColor = glm::vec3(0.02f, 0.35f, 0.45f);
     float foamStrength        = 1.0f;
-    // Phase 3 P9: brightened fresh-foam color (was 0.65 — whitecap albedo
-    // ~0.5 linear, games push brighter; aged tint = this * foamOldColorScale).
-    glm::vec3 foamColor       = glm::vec3(0.85f, 0.87f, 0.85f);
+    // Phase 2 dramatization (A): render-time displacement scaling. Wave
+    // Scale no longer multiplies the spectrum amplitude (that scaled
+    // displacement + slope + foam together and broke shading); instead the
+    // synthesized displacement is scaled here at render time so geometry
+    // (and, via the same uniform, normals) follow — foam stays untouched.
+    float displacementScale   = 1.0f;
+    // Whitecap reflectance is roughly 0.4 in linear space; keeping the base
+    // near that value avoids the emissive white sticker look.
+    glm::vec3 foamColor       = glm::vec3(0.42f, 0.44f, 0.43f);
     float foamRoughnessAdd    = 0.4f;
     // Phase 2 P4: foam mip bias (finer-than-automatic mip for the sparse
     // foam field so distant foam doesn't dilute to a faint average).
     // Negative LOD clamps to level 0 in GLSL, so the near field is
     // unaffected. Clamped to [-2, 0] at upload.
     float foamMipBias         = -1.0f;
-    // Phase 3 P5: aged-foam tint scale (fresh x 0.55 -> flat gray, aged
-    // albedo ~0.22). Drives the fresh-bright -> aged-gray mix by the
-    // aged share of the foam field.
-    float foamOldColorScale   = 0.55f;
+    // Residual tint stays gray but readable against dark water.
+    float foamOldColorScale   = 0.72f;
     // Phase 3 P8: foam micro-normal grain (value noise, analytic gradient).
     // 0 = off. Only affects the foam's own diffuse term.
     float foamNormalStrength  = 0.25f;
@@ -133,13 +137,6 @@ public:
     float foamVariationScale    = 96.0f;
     float foamVariationScale2   = 256.0f;
     float foamVariationStrength = 0.25f;
-    // Emergence modulation: breaks the synchronized crest-foam breathing
-    // (all locations foamed at the same wave period). World-space noise
-    // drifting with time — 32 m scale, ~5 m/s drift -> ~6 s fluctuation
-    // per location, +-30%.
-    float foamEmergenceScale    = 32.0f;
-    float foamEmergenceSpeed    = 5.0f;
-    float foamEmergenceStrength = 0.3f;
     // Shading debug view (plan section 44): 0=final 1=normal 2=fresnel
     // 3=specular 4=scatter 5=env reflection 6=foam 7=LOD level
     int debugShadingMode = 0;

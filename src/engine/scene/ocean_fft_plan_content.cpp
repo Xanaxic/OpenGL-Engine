@@ -311,9 +311,6 @@ void OceanFftPlanContent::renderOcean() const {
     glUniform1f(glGetUniformLocation(program_, "uFoamVariationStrength"), foamVariationStrength);
     // Emergence modulation: world-space time-drifting noise, breaks the
     // synchronized crest-foam breathing.
-    glUniform1f(glGetUniformLocation(program_, "uFoamEmergenceScale"),    foamEmergenceScale);
-    glUniform1f(glGetUniformLocation(program_, "uFoamEmergenceSpeed"),    foamEmergenceSpeed);
-    glUniform1f(glGetUniformLocation(program_, "uFoamEmergenceStrength"), foamEmergenceStrength);
     glUniform1f(glGetUniformLocation(program_, "uMaxEnvironmentMip"),  maxEnvironmentMip_);
     glUniform1i(glGetUniformLocation(program_, "uDebugMode"),          debugShadingMode);
 
@@ -343,6 +340,7 @@ void OceanFftPlanContent::renderOcean() const {
         glUniform1i(glGetUniformLocation(program_, "uFoamData"), 3);
         glUniform1fv(glGetUniformLocation(program_, "uCascadeLength"), 4, cascadeLength_);
         glUniform1fv(glGetUniformLocation(program_, "uCascadeWeight"), 4, displacementWeight_);
+        glUniform1f(glGetUniformLocation(program_, "uDisplacementScale"), displacementScale);
         glUniform1fv(glGetUniformLocation(program_, "uSlopeWeight"), 4, slopeWeight_);
         glUniform1fv(glGetUniformLocation(program_, "uFoamWeight"), 4, foamWeight_);
         glUniform1f(glGetUniformLocation(program_, "uFoamBias"), foamBias_);
