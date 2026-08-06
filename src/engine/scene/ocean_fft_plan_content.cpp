@@ -246,10 +246,12 @@ void OceanFftPlanContent::setEnvironmentCubemap(unsigned int cubemapId) {
         // Compute the top mip level from the base width so reflection LOD
         // never samples out of range (plan section 39: lod = roughness *
         // maxMip). GL_TEXTURE_MAX_LEVEL defaults to 1000 and is not usable.
-        glBindTexture(GL_TEXTURE_CUBE_MAP, cubemapId);
+        // Use the texture-object query (GL 4.5): glGetTexLevelParameteriv
+        // rejects GL_TEXTURE_CUBE_MAP as a target (only the *_POSITIVE_* face
+        // enums are accepted) and would raise GL_INVALID_ENUM every frame,
+        // leaving maxEnvironmentMip_ stuck at its default.
         GLint w = 0;
-        glGetTexLevelParameteriv(GL_TEXTURE_CUBE_MAP, 0, GL_TEXTURE_WIDTH, &w);
-        glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+        glGetTextureLevelParameteriv(cubemapId, 0, GL_TEXTURE_WIDTH, &w);
         if (w > 0) {
             int levels = 1;
             while ((w >> levels) > 0) {
