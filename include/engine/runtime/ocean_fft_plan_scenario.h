@@ -83,10 +83,16 @@ private:
     float swellDirDeg_     = 40.0f;
     float swellGamma_      = 7.0f;
     float swellWavelength_ = 300.0f;
-    // Whitewater particle debug render flags (ticket F/G).
+    // Whitewater particle debug render flags (ticket F/G + ticket 2).
     bool  showParticleLines_       = false;
     bool  showParticleDebugColors_ = true;
     float particleLineScale_       = 0.5f;
+    bool  showParticleCurlLines_   = false;   // curl-noise flow lines
+    int   particleColorMode_       = 0;       // 0=type 1=inversion residual 2=LOD class
+    bool  showParticleImpacts_     = false;   // impact event quads
+    // Cached camera position for the GPU particle passes (onUpdate runs
+    // before onRender, so the previous frame's position is used).
+    glm::vec3 cameraPos_{0.0f, 18.0f, 60.0f};
 };
 
 }  // namespace engine::runtime

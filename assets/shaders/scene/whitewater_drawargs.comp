@@ -1,35 +1,62 @@
 #version 430 core
 
 // ---------------------------------------------------------------------------
-// Whitewater D - Indirect draw argument refresh.
+// Whitewater D - Indirect draw argument refresh (ticket 2).
 //
-// Writes the glDrawArraysIndirect command from the alive count built by the
-// update + emit passes. The command is an instanced quad (6 vertices per
-// instance); the render pass (ticket F) indexes the alive list by
-// gl_InstanceID. Runs on one thread per frame after the alive list is final.
+// Writes the three glDrawArraysIndirect commands from the counter buffer:
+//   args[0..4]   particle billboards   GL_TRIANGLES, 6 verts/inst,
+//               inst = aliveNext (committed by the sim pass)
+//   args[5..9]   velocity debug lines  GL_LINES, 2 verts/inst,
+//               inst = aliveNext
+//   args[10..14] impact-point quads    GL_TRIANGLES, 6 verts/inst,
+//               inst = impactCount (capped by uMaxImpactEvents)
+// Runs on one thread per frame after the sim pass has committed the spawn
+// requests and finalized the alive list. Each draw pass indexes the alive /
+// impact list by gl_InstanceID.
+//
+// Counters layout (uint[12]):
+//   0 = aliveCur  1 = aliveNext  2 = deadTop  3 = spawnCount
+//   4 = sprayEmitted  5 = spumeEmitted  6 = mistEmitted  7 = activeEvents
+//   8 = impactCount  9 = inversionMaxResidual  10 = drawInstanceMirror
+//   11 = reserved
 // ---------------------------------------------------------------------------
 
 layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) buffer Counters { uint counters[]; };
-layout(std430, binding = 1) buffer DrawArgs { uint args[10]; };
+layout(std430, binding = 1) buffer DrawArgs { uint args[15]; };
+
+uniform uint uMaxImpactEvents;
+
+const uint kAliveCur            = 0u;
+const uint kAliveNext           = 1u;
+const uint kImpactCount         = 8u;
+const uint kDrawInstanceMirror  = 10u;
 
 void main() {
     // Quad command (glDrawArraysIndirect GL_TRIANGLES): 6 vertices/instance.
     args[0] = 6u;
-    args[1] = counters[1];   // instance count = particles alive this frame
+    args[1] = counters[kAliveNext];   // instance count = particles alive this frame
     args[2] = 0u;
     args[3] = 0u;
     args[4] = 0u;
     // Line command (glDrawArraysIndirect GL_LINES): 2 vertices/instance.
     args[5] = 2u;
-    args[6] = counters[1];
+    args[6] = counters[kAliveNext];
     args[7] = 0u;
     args[8] = 0u;
     args[9] = 0u;
-    counters[7] = args[1];   // mirror for the ImGui counters
+    // Impact-point command (glDrawArraysIndirect GL_TRIANGLES): one quad per
+    // recorded impact event, capped at the impact buffer capacity.
+    args[10] = 6u;
+    args[11] = min(counters[kImpactCount], uMaxImpactEvents);
+    args[12] = 0u;
+    args[13] = 0u;
+    args[14] = 0u;
+
+    counters[kDrawInstanceMirror] = args[1];   // mirror for the ImGui counters
     // The update pass reads counters[0] as its input alive count; the alive
     // list ping-pong flips AFTER this pass, so carry this frame's final
     // alive count into the slot the next update pass will read.
-    counters[0] = args[1];
+    counters[kAliveCur] = args[1];
 }

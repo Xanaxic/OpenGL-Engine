@@ -35,39 +35,58 @@ public:
     static constexpr int kStateSize      = 256; // low-res event state grid
     static constexpr int kBreakVisualCount = 6; // compression/crestness/onset/sustained/energy/state
     static constexpr int kMaxParticles   = 65536;
+    // Spawn requests are staged in a bounded ring buffer between the emit
+    // and update passes (per-frame cap; excess spawns are dropped).
+    static constexpr int kSpawnRequestCap = 4096;
+    // Per-frame impact events (ocean collision response) appended by the
+    // update pass and drawn as instanced quads by the render pass.
+    static constexpr int kMaxImpactEvents = 4096;
 
     // ------------------------------------------------------------------
-    // GPU particle (std430 layout, 64 bytes — must match whitewater_emit /
-    // whitewater_update shader structs exactly). GLSL std430 pads the
-    // struct to a multiple of its largest member alignment (vec4 -> 16B),
-    // so 56 bytes of fields become 64 bytes on the GPU.
+    // GPU particle (std430 layout, 64 bytes — must match shader structs
+    // exactly (4x vec4 std430)). Each row is one vec4: position+life /
+    // velocity+maxLife / size,rotation,type,seed / auxiliary (x=inversion
+    // residual, y=per-type state, zw reserved).
     // ------------------------------------------------------------------
     struct Particle {
-        float px = 0.0f, py = 0.0f, pz = 0.0f, _pw = 0.0f;  // world position
-        float vx = 0.0f, vy = 0.0f, vz = 0.0f, _vw = 0.0f;  // world velocity (m/s)
-        float life = 0.0f;                      // remaining lifetime (s)
-        float maxLife = 1.0f;                   // initial lifetime (s)
-        unsigned int type = 0;                  // 0=spray 1=spume 2=mist
-        unsigned int seed = 0;                  // hash seed
-        float size = 0.1f;                      // billboard half-size (m)
-        float _pad = 0.0f;                      // GLSL struct tail padding (8B)
-        float _pad2 = 0.0f;
-        float _pad3 = 0.0f;
+        float px = 0.0f, py = 0.0f, pz = 0.0f, life = 0.0f;    // world position + remaining life (s)
+        float vx = 0.0f, vy = 0.0f, vz = 0.0f, maxLife = 1.0f;  // world velocity (m/s) + initial life (s)
+        float size = 0.1f, rotation = 0.0f;                     // billboard half-size (m) + rotation (rad)
+        unsigned int type = 0, seed = 0;                        // 0=spray 1=spume 2=mist + hash seed
+        float aux0 = 0.0f, aux1 = 0.0f, aux2 = 0.0f, aux3 = 0.0f;  // aux0=inversion residual, aux1=per-type state
     };
-    // Alive-list alive/dead indices; counters (uint[8]):
+
+    // ------------------------------------------------------------------
+    // Impact event (std430 layout, 32 bytes = 2x vec4, must match the
+    // shader structs exactly): positionEnergy (xyz = impact point, w =
+    // impact energy) + velocityType (xyz = impact velocity, w = type).
+    // ------------------------------------------------------------------
+    struct ImpactEvent {
+        glm::vec4 positionEnergy;   // xyz = impact position, w = impact energy
+        glm::vec4 velocityType;     // xyz = impact velocity, w = particle type
+    };
+
+    // Alive-list alive/dead indices; counters (uint[12]):
     //   0 = aliveCur (alive count on the update pass input side)
     //   1 = aliveNext (append counter for the alive list being built)
-    //   2 = deadTop (stack pointer, init = kMaxParticles),
-    //   3 = emittedSpray, 4 = emittedSpume, 5 = emittedMist,
-    //   6 = activeEvents, 7 = drawInstanceCount (mirror).
+    //   2 = deadTop (stack pointer, init = kMaxParticles)
+    //   3 = spawnCount (spawn requests appended to spawnRequestBuf)
+    //   4 = sprayEmitted, 5 = spumeEmitted, 6 = mistEmitted,
+    //   7 = activeEvents, 8 = impactCount, 9 = inversionMaxResidual,
+    //   10 = drawInstanceMirror, 11 = reserved.
     static constexpr int kCounterAlive = 0;
     static constexpr int kCounterAliveNext = 1;
     static constexpr int kCounterDeadTop = 2;
-    static constexpr int kCounterSpray = 3;
-    static constexpr int kCounterSpume = 4;
-    static constexpr int kCounterMist = 5;
-    static constexpr int kCounterActiveEvents = 6;
-    static constexpr int kCounterDraw = 7;
+    static constexpr int kCounterSpawn = 3;
+    static constexpr int kCounterSpray = 4;
+    static constexpr int kCounterSpume = 5;
+    static constexpr int kCounterMist = 6;
+    static constexpr int kCounterActiveEvents = 7;
+    static constexpr int kCounterImpacts = 8;
+    static constexpr int kCounterInversionResidual = 9;
+    static constexpr int kCounterDraw = 10;
+    static constexpr int kCounterReserved = 11;
+    static constexpr int kCounterCount = 12;
 
     // ------------------------------------------------------------------
     // Break Event Field + event state parameters (whitewater plan ticket 1).
@@ -116,14 +135,75 @@ public:
     };
 
     // ------------------------------------------------------------------
-    // Particle physics parameters (whitewater plan ticket 1, section 5).
+    // Particle physics parameters (whitewater plan ticket 2, section 5).
     // Per-type arrays: x=spray, y=spume, z=mist.
     // ------------------------------------------------------------------
     struct PhysicsParams {
-        float drag[3]        = {0.5f, 1.5f, 6.0f};   // linear drag (1/s)
-        float windInfluence[3] = {0.3f, 0.8f, 1.2f};  // wind force multiplier
-        float buoyancy[3]    = {1.0f, 0.8f, 0.5f};    // gravity scale
-        float maxFallSpeed   = 20.0f;                  // terminal velocity (m/s)
+        float linearDrag[3]         = {0.25f, 0.0f, 0.0f};   // linear drag (1/s)
+        float quadraticDrag[3]      = {0.08f, 0.0f, 0.0f};   // quadratic drag (1/m)
+        float dragResponse[3]       = {0.0f, 4.5f, 8.0f};    // wind force multiplier (spume/mist catch the wind)
+        float gravityScale[3]       = {1.0f, 0.4f, 0.08f};   // gravity scale (mist ~ neutral buoyancy)
+        float surfaceInheritance[3] = {0.0f, 0.6f, 0.0f};    // surface velocity inheritance (spume rides the flow)
+        float turbulenceStrength[3] = {0.1f, 0.4f, 0.75f};   // curl-noise turbulence strength
+        float mistUpdraft           = 0.4f;                  // upward drift for mist (m/s)
+        float maxFallSpeed          = 25.0f;                 // terminal velocity (m/s)
+    };
+
+    // ------------------------------------------------------------------
+    // Ocean collision parameters (ticket 2): particle-surface collision via
+    // the choppy-map inversion (same fixed-point iteration as the boat
+    // surface query), near/far iteration count blend, and the impact-event
+    // response. maxSubstepDt / maxSubsteps bound the substep integrator.
+    // ------------------------------------------------------------------
+    struct CollisionParams {
+        float collisionEpsilon   = 0.01f;   // surface collision envelope (m)
+        int   inversionIterNear  = 3;       // choppy-map inversion iterations near camera
+        int   inversionIterFar   = 2;       // inversion iterations far from camera
+        float inversionNearDist  = 30.0f;   // near/far inversion blend distance (m)
+        float impactMassScale    = 1.0f;    // impact event energy scale
+        float maxSubstepDt       = 1.0f / 60.0f;
+        int   maxSubsteps        = 3;
+    };
+
+    // Curl-noise advection of the turbulence force (ticket 2).
+    struct NoiseParams {
+        float noiseFrequency = 0.5f;   // world-space noise scale (1/m)
+        float noiseSpeed     = 1.2f;   // noise advection speed
+    };
+
+    // Distance/emission LOD (ticket 2): near/mid/far bands set particle
+    // quality and the per-frame spawn budget.
+    struct LodParams {
+        float nearDist      = 25.0f;    // near band distance (m)
+        float midDist       = 70.0f;    // mid band distance (m)
+        float spawnBudget   = 1500.0f;  // per-frame spawn cap near the camera
+        float mistMidFactor = 0.3f;     // mist spawn scale in the mid band
+    };
+
+    // Physics subsystem toggles (ticket 2 debug).
+    struct DebugToggles {
+        int enableGravity    = 1;
+        int enableDrag       = 1;
+        int enableWind       = 1;
+        int enableTurbulence = 1;
+        int enableCollision  = 1;
+        int enableSubsteps   = 1;
+    };
+
+    // ------------------------------------------------------------------
+    // Render debug parameters (ticket 2): draw modes for the particle
+    // render pass. colorMode: 0=type, 1=inversion residual (aux0),
+    // 2=LOD class.
+    // ------------------------------------------------------------------
+    struct RenderDebugParams {
+        bool  typeColor         = true;
+        bool  velocityLines     = false;
+        float lineScale         = 0.5f;
+        bool  curlLines         = false;
+        int   colorMode         = 0;    // 0=type 1=inversion residual 2=LOD class
+        bool  showImpacts       = false;
+        bool  impactEnergyColor = true;
+        float time              = 0.0f;
     };
 
     void initialize();
@@ -136,22 +216,30 @@ public:
     // Computes the Break Event Field (breakFieldTex_/breakEnergyTex_) and
     // the temporal event state (breakStateTex_) from the current wave state.
     void updateBreakField(const OceanFftPlanSimulation& ocean, float deltaTime);
-    // GPU particle stage: rebuilds the alive list (update pass), spawns new
-    // particles from the event state (emit pass) and refreshes the indirect
-    // draw arguments. All simulation state stays in SSBOs (no CPU readback).
+    // GPU particle stage: spawns new particles from the event state into a
+    // staging buffer (emit pass), commits them and integrates the alive list
+    // with ocean collision (update pass), then refreshes the indirect draw
+    // arguments. simTime is the scaled absolute simulation time (same base
+    // as updateVelocity). All simulation state stays in SSBOs (no CPU
+    // readback). Flow: zero counters[1]/[3]/[8] -> emit -> update ->
+    // drawargs -> aliveIndex_^=1.
     void updateParticles(const OceanFftPlanSimulation& ocean, float deltaTime,
-                         float windSpeed, float windDirection);
+                         float simTime, float windSpeed, float windDirection,
+                         const glm::vec3& cameraPos);
 
     // Renders the alive particles as instanced quad billboards into the
     // current framebuffer (called after the ocean pass, before bloom).
-    // drawLines enables the velocity-direction debug lines (GL_LINES).
+    // params selects the draw mode: type/velocity-line/curl-line debug
+    // lines, per-type/inversion-residual/LOD-class coloring and the impact
+    // point quads.
     void renderParticles(const glm::mat4& viewProj, const glm::vec3& cameraRight,
-                         const glm::vec3& cameraUp, bool drawLines,
-                         bool debugTypeColor, float lineScale);
+                         const glm::vec3& cameraUp, const glm::vec3& cameraPos,
+                         const RenderDebugParams& params);
 
     // Debug readback for the ImGui counters (async fence pattern); the
-    // returned array is {alive, deadTop, spray, spume, mist, activeEvents}.
-    bool readParticleCounters(std::array<unsigned int, 6>& out) const;
+    // returned array is {alive, deadTop, spray, spume, mist, activeEvents,
+    // spawnCount, impactCount, inversionMaxResidual}.
+    bool readParticleCounters(std::array<unsigned int, 9>& out) const;
 
     unsigned int velocityTexture() const { return velocityTex_; }
     // Per-cascade RGBA8 debug visualization (hue = flow direction, alpha =
@@ -176,6 +264,14 @@ public:
     const EmitParams&   emitParams() const   { return emit_; }
     PhysicsParams&      physicsParams()      { return physics_; }
     const PhysicsParams& physicsParams() const { return physics_; }
+    CollisionParams&    collisionParams()    { return collision_; }
+    const CollisionParams& collisionParams() const { return collision_; }
+    NoiseParams&        noiseParams()        { return noise_; }
+    const NoiseParams&  noiseParams() const  { return noise_; }
+    LodParams&          lodParams()          { return lod_; }
+    const LodParams&    lodParams() const    { return lod_; }
+    DebugToggles&       debugToggles()       { return debugToggles_; }
+    const DebugToggles& debugToggles() const { return debugToggles_; }
 
     bool initialized() const { return initialized_; }
 
@@ -194,9 +290,12 @@ private:
                              int channel, float scale, int visualIndex);
     void createParticleSSBOs();
     void destroyParticleSSBOs();
-    void dispatchParticleUpdate(float deltaTime);
+    void dispatchParticleUpdate(const OceanFftPlanSimulation& ocean, float deltaTime,
+                                float simTime, float windSpeed, float windDirection,
+                                const glm::vec3& cameraPos);
     void dispatchParticleEmit(const OceanFftPlanSimulation& ocean, float deltaTime,
-                              float windSpeed, float windDirection);
+                              float simTime, float windSpeed, float windDirection,
+                              const glm::vec3& cameraPos);
     void dispatchDrawArgs();
     void createRenderResources();
     void destroyRenderResources();
@@ -222,12 +321,14 @@ private:
     unsigned int breakFieldVisualTex_[kBreakVisualCount] = {};  // RGBA8 2D
 
     // Particle system SSBOs.
-    unsigned int particlePool_   = 0;   // Particle[kMaxParticles] (48B each)
-    unsigned int aliveList_[2]   = {0, 0};  // uint[kMaxParticles] ping-pong
-    unsigned int deadList_       = 0;   // uint[kMaxParticles] stack
-    unsigned int countersSSBO_   = 0;   // uint[8]
-    unsigned int drawArgsSSBO_   = 0;   // indirect draw args
-    int aliveIndex_              = 0;
+    unsigned int particlePool_      = 0;   // Particle[kMaxParticles] (64B each)
+    unsigned int aliveList_[2]      = {0, 0};  // uint[kMaxParticles] ping-pong
+    unsigned int deadList_          = 0;   // uint[kMaxParticles] stack
+    unsigned int spawnRequestBuf_   = 0;   // Particle[kSpawnRequestCap] staging
+    unsigned int impactEventBuf_    = 0;   // ImpactEvent[kMaxImpactEvents]
+    unsigned int countersSSBO_      = 0;   // uint[kCounterCount]
+    unsigned int drawArgsSSBO_      = 0;   // uint[15] indirect draw args
+    int aliveIndex_                 = 0;
 
     unsigned int velocitySpectrumProgram_  = 0;
     unsigned int velocityAssembleProgram_  = 0;
@@ -248,11 +349,15 @@ private:
     // Async counter readback (ImGui display only; never used for simulation).
     void* counterSync_   = nullptr;
     bool  counterPending_ = false;
-    std::array<unsigned int, 6> counterResult_{};
+    std::array<unsigned int, 9> counterResult_{};
 
     BreakFieldParams breakField_;
     EmitParams emit_;
     PhysicsParams physics_;
+    CollisionParams collision_;
+    NoiseParams noise_;
+    LodParams lod_;
+    DebugToggles debugToggles_;
     float windSpeed_ = 0.0f;       // cached for the update pass
     float windDirection_ = 0.0f;   // cached for the update pass
     bool initialized_ = false;

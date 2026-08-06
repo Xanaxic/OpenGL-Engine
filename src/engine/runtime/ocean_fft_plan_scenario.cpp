@@ -166,13 +166,17 @@ void OceanFftPlanScenario::onUpdate(const float deltaTime) {
     oceanFft_.update(time_, simDt);
     whitewater_.updateVelocity(oceanFft_, time_ * oceanFft_.globalParams().timeScale);
     whitewater_.updateBreakField(oceanFft_, simDt);
-    // Particle stage: rebuild alive list, spawn from the event state and
-    // refresh the indirect draw args. Wind comes from the primary cascade's
+    // Particle stage: spawn requests are staged (emit pass), committed and
+    // integrated with ocean collision (update pass), then the indirect draw
+    // args are refreshed. simTime is the scaled absolute simulation time
+    // (same base as updateVelocity). Wind comes from the primary cascade's
     // spectrum inputs (speed m/s, direction radians).
     whitewater_.updateParticles(
         oceanFft_, simDt,
+        time_ * oceanFft_.globalParams().timeScale,
         oceanFft_.spectrumWindSpeed(0),
-        oceanFft_.spectrumParams(0).windAngle);
+        oceanFft_.spectrumParams(0).windAngle,
+        cameraPos_);
 
     std::array<float, 4> lengths{};
     std::array<float, 4> displacementWeights{};
@@ -405,9 +409,18 @@ void OceanFftPlanScenario::onRender(engine::renderer::RenderContext& context) {
         const glm::mat3 viewBasis(view);
         const glm::vec3 camRight = glm::normalize(viewBasis[0]);
         const glm::vec3 camUp = glm::normalize(viewBasis[1]);
-        whitewater_.renderParticles(proj * view, camRight, camUp,
-                                    showParticleLines_, showParticleDebugColors_,
-                                    particleLineScale_);
+        cameraPos_ = camera->Position;
+        engine::scene::OceanWhitewaterSimulation::RenderDebugParams renderParams;
+        renderParams.typeColor         = showParticleDebugColors_;
+        renderParams.velocityLines     = showParticleLines_;
+        renderParams.lineScale         = particleLineScale_;
+        renderParams.curlLines         = showParticleCurlLines_;
+        renderParams.colorMode         = particleColorMode_;
+        renderParams.showImpacts       = showParticleImpacts_;
+        renderParams.impactEnergyColor = true;
+        renderParams.time              = time_ * oceanFft_.globalParams().timeScale;
+        whitewater_.renderParticles(proj * view, camRight, camUp, camera->Position,
+                                    renderParams);
     }
 
     engine::renderer::Framebuffer::bindDefault();
@@ -437,7 +450,7 @@ const std::vector<SceneNodeInfo>& OceanFftPlanScenario::sceneNodes() const {
 std::vector<InspectorEntry> OceanFftPlanScenario::inspectorData(const int nodeId) const {
     if (nodeId == 21) {
         // Whitewater particle + break-event counters (async display only).
-        std::array<unsigned int, 6> counts{};
+        std::array<unsigned int, 9> counts{};
         const bool ready = whitewater_.readParticleCounters(counts);
         if (!ready) {
             return {{"Whitewater", "counters warming up"}};
@@ -449,10 +462,13 @@ std::vector<InspectorEntry> OceanFftPlanScenario::inspectorData(const int nodeId
             {"Alive particles", std::to_string(alive)},
             {"Pool free slots", std::to_string(deadTop)},
             {"Pool invariant", alive + deadTop == 65536 ? "PASS" : "FAIL"},
+            {"Spawn requests", std::to_string(counts[6])},
             {"Emitted spray", std::to_string(counts[2])},
             {"Emitted spume", std::to_string(counts[3])},
             {"Emitted mist", std::to_string(counts[4])},
             {"Active break events", std::to_string(counts[5])},
+            {"Impact events", std::to_string(counts[7])},
+            {"Inversion max residual", std::to_string(counts[8])},
             {"Simulation", "GPU-only (SSBO alive/dead list + indirect draw)"},
         };
     }
@@ -648,6 +664,38 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
     builder.addToggle("ww_show_lines", "Particle Velocity Lines", showParticleLines_);
     builder.addToggle("ww_debug_colors", "Particle Type Colors", showParticleDebugColors_);
     builder.addSliderFloat("ww_line_scale", "Velocity Line Scale", particleLineScale_, 0.05f, 2.0f);
+    builder.addToggle("ww_show_curl", "Particle Curl Lines", showParticleCurlLines_);
+    builder.addToggle("ww_show_impacts", "Particle Impact Quads", showParticleImpacts_);
+    builder.addChoice("ww_color_mode", "Particle Color Mode", particleColorMode_,
+                      {"Type colors", "Inversion residual", "LOD class"});
+
+    // --- Whitewater: ticket-2 physics / collision / LOD ---
+    const auto& wwPhys = whitewater_.physicsParams();
+    builder.addSliderFloat("ww_drag_lin_0", "Linear Drag Spray", wwPhys.linearDrag[0], 0.0f, 2.0f);
+    builder.addSliderFloat("ww_drag_lin_1", "Linear Drag Spume", wwPhys.linearDrag[1], 0.0f, 2.0f);
+    builder.addSliderFloat("ww_drag_lin_2", "Linear Drag Mist", wwPhys.linearDrag[2], 0.0f, 2.0f);
+    builder.addSliderFloat("ww_grav_0", "Gravity Scale Spray", wwPhys.gravityScale[0], 0.0f, 2.0f);
+    builder.addSliderFloat("ww_grav_1", "Gravity Scale Spume", wwPhys.gravityScale[1], 0.0f, 2.0f);
+    builder.addSliderFloat("ww_grav_2", "Gravity Scale Mist", wwPhys.gravityScale[2], 0.0f, 2.0f);
+    builder.addSliderFloat("ww_turb_0", "Turbulence Spray", wwPhys.turbulenceStrength[0], 0.0f, 2.0f);
+    builder.addSliderFloat("ww_turb_1", "Turbulence Spume", wwPhys.turbulenceStrength[1], 0.0f, 2.0f);
+    builder.addSliderFloat("ww_turb_2", "Turbulence Mist", wwPhys.turbulenceStrength[2], 0.0f, 2.0f);
+
+    const auto& wwColl = whitewater_.collisionParams();
+    builder.addSliderFloat("ww_coll_eps", "Collision Epsilon", wwColl.collisionEpsilon, 0.0f, 0.1f);
+
+    const auto& wwLod = whitewater_.lodParams();
+    builder.addSliderFloat("ww_lod_near", "LOD Near Dist", wwLod.nearDist, 5.0f, 100.0f);
+    builder.addSliderFloat("ww_lod_mid", "LOD Mid Dist", wwLod.midDist, 20.0f, 200.0f);
+    builder.addSliderFloat("ww_spawn_budget", "Spawn Budget", wwLod.spawnBudget, 100.0f, 6000.0f);
+
+    const auto& wwTog = whitewater_.debugToggles();
+    builder.addToggle("ww_toggle_gravity", "Enable Gravity", wwTog.enableGravity != 0);
+    builder.addToggle("ww_toggle_drag", "Enable Drag", wwTog.enableDrag != 0);
+    builder.addToggle("ww_toggle_wind", "Enable Wind", wwTog.enableWind != 0);
+    builder.addToggle("ww_toggle_turbulence", "Enable Turbulence", wwTog.enableTurbulence != 0);
+    builder.addToggle("ww_toggle_collision", "Enable Collision", wwTog.enableCollision != 0);
+    builder.addToggle("ww_toggle_substeps", "Enable Substeps", wwTog.enableSubsteps != 0);
 }
 
 void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& change) {
@@ -822,6 +870,50 @@ void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& chang
         showParticleDebugColors_ = change.boolValue;
     } else if (change.id == "ww_line_scale") {
         particleLineScale_ = change.floatValue;
+    } else if (change.id == "ww_show_curl") {
+        showParticleCurlLines_ = change.boolValue;
+    } else if (change.id == "ww_show_impacts") {
+        showParticleImpacts_ = change.boolValue;
+    } else if (change.id == "ww_color_mode") {
+        particleColorMode_ = change.intValue;
+    } else if (change.id == "ww_drag_lin_0") {
+        whitewater_.physicsParams().linearDrag[0] = change.floatValue;
+    } else if (change.id == "ww_drag_lin_1") {
+        whitewater_.physicsParams().linearDrag[1] = change.floatValue;
+    } else if (change.id == "ww_drag_lin_2") {
+        whitewater_.physicsParams().linearDrag[2] = change.floatValue;
+    } else if (change.id == "ww_grav_0") {
+        whitewater_.physicsParams().gravityScale[0] = change.floatValue;
+    } else if (change.id == "ww_grav_1") {
+        whitewater_.physicsParams().gravityScale[1] = change.floatValue;
+    } else if (change.id == "ww_grav_2") {
+        whitewater_.physicsParams().gravityScale[2] = change.floatValue;
+    } else if (change.id == "ww_turb_0") {
+        whitewater_.physicsParams().turbulenceStrength[0] = change.floatValue;
+    } else if (change.id == "ww_turb_1") {
+        whitewater_.physicsParams().turbulenceStrength[1] = change.floatValue;
+    } else if (change.id == "ww_turb_2") {
+        whitewater_.physicsParams().turbulenceStrength[2] = change.floatValue;
+    } else if (change.id == "ww_coll_eps") {
+        whitewater_.collisionParams().collisionEpsilon = change.floatValue;
+    } else if (change.id == "ww_lod_near") {
+        whitewater_.lodParams().nearDist = change.floatValue;
+    } else if (change.id == "ww_lod_mid") {
+        whitewater_.lodParams().midDist = change.floatValue;
+    } else if (change.id == "ww_spawn_budget") {
+        whitewater_.lodParams().spawnBudget = change.floatValue;
+    } else if (change.id == "ww_toggle_gravity") {
+        whitewater_.debugToggles().enableGravity = change.boolValue ? 1 : 0;
+    } else if (change.id == "ww_toggle_drag") {
+        whitewater_.debugToggles().enableDrag = change.boolValue ? 1 : 0;
+    } else if (change.id == "ww_toggle_wind") {
+        whitewater_.debugToggles().enableWind = change.boolValue ? 1 : 0;
+    } else if (change.id == "ww_toggle_turbulence") {
+        whitewater_.debugToggles().enableTurbulence = change.boolValue ? 1 : 0;
+    } else if (change.id == "ww_toggle_collision") {
+        whitewater_.debugToggles().enableCollision = change.boolValue ? 1 : 0;
+    } else if (change.id == "ww_toggle_substeps") {
+        whitewater_.debugToggles().enableSubsteps = change.boolValue ? 1 : 0;
     }
 }
 

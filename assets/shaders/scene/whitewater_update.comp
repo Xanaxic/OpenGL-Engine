@@ -1,95 +1,528 @@
 #version 430 core
 
 // ---------------------------------------------------------------------------
-// Whitewater D - Particle update (skeleton; physics in ticket F).
+// Whitewater - GPU particle simulation pass (update).
 //
-// Rebuilds the alive list: for every particle alive on the input side,
-// decrement the lifetime and write the surviving slots into the next alive
-// list; dead particles return to the dead stack. Ticket F adds the real
-// integration (gravity / wind / drag by type) — the lifecycle plumbing is
-// already correct here.
+// One dispatch with two sections:
+//   [0, spawnCount)                    commit section: consume this frame's
+//                                      spawn requests — pop a dead pool slot,
+//                                      write the Particle into the pool and
+//                                      append the slot to the alive-next list.
+//   [spawnCount, spawnCount+aliveCur)  integrate section: per-type dynamics
+//                                      (spray/spume/mist) with substepping,
+//                                      FFT ocean collision (fixed-point
+//                                      inversion, the same surface the boat
+//                                      and mesh see), impact events, and the
+//                                      lifecycle size / rotation state.
+// Survivors append to alive-next; dead particles return to the dead stack.
 //
-// Counters: 0 = aliveCur (input count), 1 = aliveNext (output append,
-// CPU-reset each frame), 2 = deadTop, 3-5 = per-type emitted, 6 = events.
+// Counters (uint[12]):
+//   0 aliveCur   1 aliveNext   2 deadTop    3 spawnCount
+//   4 sprayEmitted 5 spumeEmitted 6 mistEmitted 7 activeEvents
+//   8 impactCount 9 inversionMaxResidual (atomicMax on uint bits)
+//   10 drawInstanceMirror 11 reserved
 // ---------------------------------------------------------------------------
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-// Particle layout MUST match the C++ mirror exactly (56 bytes). vec4 fields
-// are used instead of vec3 because std430 aligns vec3 to 16 bytes, which
-// would silently pad the struct differently than the CPU-side packing.
+// ---------------------------------------------------------------------------
+// Structs — MUST match the C++ mirror exactly (64 bytes per particle).
+// ---------------------------------------------------------------------------
 struct Particle {
-    vec4  position;    // xyz = world position, w = pad
-    vec4  velocity;    // xyz = world velocity (m/s), w = pad
-    float life;        // remaining lifetime (s)
-    float maxLife;     // initial lifetime (s)
-    uint  type;        // 0=spray 1=spume 2=mist
-    uint  seed;        // hash seed
-    float size;        // billboard half-size (m)
-    float _pad;
+    vec4  positionLife;     // xyz = world position, w = remaining life (s)
+    vec4  velocityMaxLife;  // xyz = world velocity (m/s), w = initial life (s)
+    vec4  sizeRotationType; // x = size, y = rotation, z = type (0 spray 1 spume 2 mist),
+                            // w = seed (stored as uint bits)
+    vec4  auxiliary;        // x = inversion residual, y = per-type state, zw reserved
 };
 
-layout(std430, binding = 0) readonly  buffer AliveIn   { uint inIds[]; };
-layout(std430, binding = 1) writeonly buffer AliveOut  { uint outIds[]; };
-layout(std430, binding = 2) buffer    DeadStack  { uint deadIds[]; };
-layout(std430, binding = 3) buffer    Particles  { Particle particles[]; };
-layout(std430, binding = 4) buffer    Counters   { uint counters[]; };
+struct ImpactEvent {
+    vec4  positionEnergy;   // xyz = impact position, w = impact energy
+    vec4  velocityType;     // xyz = pre-impact velocity, w = particle type
+};
 
-uniform uint   uMaxParticles;
-uniform float  uDeltaTime;
-uniform float  uGravity;         // m/s^2 (positive magnitude, applied -Y)
-uniform float  uWindSpeed;       // m/s
-uniform float  uWindDirection;   // radians
-// Per-type physics (x=spray, y=spume, z=mist):
-uniform vec3   uDrag;            // linear drag coefficient (1/s)
-uniform vec3   uWindInfluence;   // wind force multiplier per type
-uniform vec3   uBuoyancy;        // per-type gravity scale (1=full gravity)
-uniform float  uMaxFallSpeed;    // terminal velocity cap (m/s)
+// ---------------------------------------------------------------------------
+// Buffers (std430).
+// ---------------------------------------------------------------------------
+layout(std430, binding = 0) readonly  buffer AliveCurBuf  { uint aliveCurIds[]; };
+layout(std430, binding = 1) writeonly buffer AliveNextBuf { uint aliveNextIds[]; };
+layout(std430, binding = 2) buffer    DeadListBuf  { uint deadListIds[]; };
+layout(std430, binding = 3) buffer    ParticlesBuf { Particle particles[]; };
+layout(std430, binding = 4) readonly  buffer SpawnReqBuf  { Particle spawnRequests[]; };
+layout(std430, binding = 5) writeonly buffer ImpactBuf    { ImpactEvent impactEvents[]; };
+layout(std430, binding = 6) buffer    CountersBuf  { uint counters[]; };
 
-const float PI = 3.141592653589793;
+// ---------------------------------------------------------------------------
+// Textures — the persistent FFT ocean fields, GL_REPEAT so the rest-space uv
+// tiles automatically. Sampled with textureLod at level 0 exactly like
+// ocean_surface_query.comp.
+// ---------------------------------------------------------------------------
+layout(binding = 0) uniform sampler2DArray uDisplacementFoam;
+layout(binding = 1) uniform sampler2DArray uSlopeData;
+layout(binding = 2) uniform sampler2DArray uVelocity;
+layout(binding = 3) uniform sampler2DArray uBreakEnergy;   // reserved for this stage
 
+// ---------------------------------------------------------------------------
+// Uniforms — uploaded by the C++ side under exactly these names.
+// ---------------------------------------------------------------------------
+uniform uint  uMaxParticles;        // particle pool size
+uniform uint  uMaxImpactEvents;     // impact event ring capacity
+
+uniform float uFrameDt;             // frame delta time (s)
+uniform float uMaxSubstepDt;        // maximum substep length (s)
+uniform int   uMaxSubsteps;         // maximum substep count
+uniform int   uEnableSubsteps;      // 1 = substep integration
+
+uniform float uCascadeLength[4];    // per-cascade patch length (m)
+uniform float uDisplacementWeight[4];
+uniform float uSlopeWeight[4];
+uniform float uVelocityWeight[4];
+uniform int   uCascadeEnabled[4];
+uniform float uWaveScale;           // displacement / slope amplitude scale
+uniform float uOceanLevel;          // still-water level (y)
+uniform vec3  uCameraPos;
+uniform float uInversionNearDist;   // distance switch for the inversion iteration count
+uniform int   uInversionIterNear;
+uniform int   uInversionIterFar;
+
+uniform float uWindSpeed;
+uniform float uWindDirection;       // radians, x/z plane
+uniform float uGravity;             // m/s^2 magnitude, applied -Y
+uniform vec3  uDragLinear;          // per-type linear drag (x=spray, y=spume, z=mist)
+uniform vec3  uDragQuadratic;       // per-type quadratic drag
+uniform vec3  uTurbulenceStrength;  // per-type curl noise strength
+uniform vec3  uSurfaceInheritance;  // spume surface-velocity inheritance (y used)
+uniform vec3  uDragResponse;        // per-type relaxation rate toward target (1/s)
+uniform vec3  uGravityScale;        // per-type gravity scale
+uniform vec3  uBaseSize;            // per-type spawn size (m) — lifecycle curve multiplies this
+uniform float uMistUpdraft;         // mist upward drift (m/s)
+uniform float uMaxFallSpeed;        // terminal velocity cap (m/s)
+
+uniform float uNoiseFrequency;      // curl noise spatial frequency
+uniform float uNoiseSpeed;          // curl noise advection speed along wind
+uniform float uSimTime;             // scaled absolute sim time (same base as the wave phase)
+
+uniform float uCollisionEpsilon;    // surface-crossing epsilon (m)
+uniform float uImpactMassScale;     // impact energy = massScale * size^2 * max(-v·n,0)^2
+
+uniform int   uEnableGravity;       // 0/1 toggles
+uniform int   uEnableDrag;
+uniform int   uEnableWind;
+uniform int   uEnableTurbulence;
+uniform int   uEnableCollision;     // 1 = ocean collision for spray/spume
+
+const uint kAliveCur    = 0u;
+const uint kAliveNext   = 1u;
+const uint kDeadTop     = 2u;
+const uint kSpawnCount  = 3u;
+const uint kImpactCount = 8u;
+const uint kInvMaxRes   = 9u;
+
+// ---------------------------------------------------------------------------
+// FFT ocean query — mirrors ocean_surface_query.comp exactly: cascade weights,
+// iteration counts, uWaveScale and the normal formula must match so particles
+// land on the SAME surface the boat and mesh see.
+// ---------------------------------------------------------------------------
+struct SurfaceField {
+    vec3  displacement;
+    vec2  slope;
+};
+
+SurfaceField sampleSurface(vec2 restXZ) {
+    SurfaceField field;
+    field.displacement = vec3(0.0);
+    field.slope = vec2(0.0);
+    for (int c = 0; c < 4; ++c) {
+        if (uCascadeEnabled[c] == 0) {
+            continue;
+        }
+        vec2 uv = restXZ / max(uCascadeLength[c], 1e-4);
+        field.displacement += uDisplacementWeight[c]
+                            * textureLod(uDisplacementFoam, vec3(uv, float(c)), 0.0).xyz;
+        field.slope += uSlopeWeight[c]
+                     * textureLod(uSlopeData, vec3(uv, float(c)), 0.0).rg;
+    }
+    field.displacement *= uWaveScale;
+    field.slope *= uWaveScale;
+    return field;
+}
+
+vec3 sampleVelocity(vec2 restXZ) {
+    vec3 velocity = vec3(0.0);
+    for (int c = 0; c < 4; ++c) {
+        if (uCascadeEnabled[c] == 0) {
+            continue;
+        }
+        vec2 uv = restXZ / max(uCascadeLength[c], 1e-4);
+        velocity += uVelocityWeight[c]
+                  * textureLod(uVelocity, vec3(uv, float(c)), 0.0).rgb;
+    }
+    // The velocity texture is the raw time derivative of the displacement;
+    // the RENDERED surface (and the collision surface, see sampleSurface)
+    // scales the displacement by uWaveScale, so the velocity of that surface
+    // is uWaveScale * V_raw. Apply the same scale so spume inheritance and
+    // the collision surface agree.
+    return velocity * uWaveScale;
+}
+
+// Invert the choppy displacement map (world = rest + displacement(rest)) with
+// the same fixed-point scheme as ocean_surface_query.comp, using a
+// distance-based iteration count.
+vec2 SolveOceanParameter(vec2 worldXZ) {
+    vec2 restXZ = worldXZ;
+    float dist = distance(worldXZ, uCameraPos.xz);
+    int iterations = (dist < uInversionNearDist) ? uInversionIterNear : uInversionIterFar;
+    for (int i = 0; i < iterations; ++i) {
+        restXZ = worldXZ - sampleSurface(restXZ).displacement.xz;
+    }
+    return restXZ;
+}
+
+// Signed height of p relative to the ocean surface (positive = above water).
+float OceanSignedHeight(vec3 p) {
+    float h = uOceanLevel + sampleSurface(SolveOceanParameter(p.xz)).displacement.y;
+    return p.y - h;
+}
+
+// ---------------------------------------------------------------------------
+// Curl noise — a divergence-free vector field, continuous in space (no
+// per-frame randomness: the value at p depends only on p). Three scalar
+// hash-gradient potentials form a vector potential; the returned field is its
+// analytic curl.
+// ---------------------------------------------------------------------------
+
+uint hashUint(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+uint hash3(uint ix, uint iy, uint iz) {
+    return hashUint(ix * 0x27D4EB2Fu ^ iy * 0x165667B1u ^ iz * 0x9E3779B9u);
+}
+
+vec3 gradientDir(uint h) {
+    vec3 g = vec3(
+        float(hashUint(h)) / 4294967296.0 * 2.0 - 1.0,
+        float(hashUint(h + 0x1234567u)) / 4294967296.0 * 2.0 - 1.0,
+        float(hashUint(h + 0x89ABCDEFu)) / 4294967296.0 * 2.0 - 1.0);
+    float len2 = dot(g, g);
+    return len2 < 1e-8 ? vec3(1.0, 0.0, 0.0) : g * inversesqrt(len2);
+}
+
+// Analytic gradient of a 3D gradient-noise scalar potential at p (integer-
+// hashed lattice gradients with quintic fade).
+vec3 noiseGradient(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = p - i;
+    vec3 fade = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    vec3 dfade = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+    int xi = int(i.x);
+    int yi = int(i.y);
+    int zi = int(i.z);
+
+    vec3 grad = vec3(0.0);
+    for (int cx = 0; cx <= 1; ++cx) {
+        float wx = (cx == 0) ? (1.0 - fade.x) : fade.x;
+        float dwx = (cx == 0) ? -dfade.x : dfade.x;
+        float fx = f.x - float(cx);
+        for (int cy = 0; cy <= 1; ++cy) {
+            float wy = (cy == 0) ? (1.0 - fade.y) : fade.y;
+            float dwy = (cy == 0) ? -dfade.y : dfade.y;
+            float fy = f.y - float(cy);
+            for (int cz = 0; cz <= 1; ++cz) {
+                float wz = (cz == 0) ? (1.0 - fade.z) : fade.z;
+                float dwz = (cz == 0) ? -dfade.z : dfade.z;
+                float fz = f.z - float(cz);
+                vec3 g = gradientDir(hash3(uint(xi + cx), uint(yi + cy), uint(zi + cz)));
+                float dotp = g.x * fx + g.y * fy + g.z * fz;
+                float w = wx * wy * wz;
+                grad += vec3(dwx * wy * wz, wx * dwy * wz, wx * wy * dwz) * dotp
+                      + w * g;
+            }
+        }
+    }
+    return grad;
+}
+
+// Divergence-free curl of the vector potential (N0,N1,N2), where Nk is the
+// scalar gradient noise at p + k*offset.
+vec3 SampleCurlNoise(vec3 p) {
+    vec3 offset = vec3(13.71, 41.23, 97.17);
+    vec3 g0 = noiseGradient(p);
+    vec3 g1 = noiseGradient(p + offset);
+    vec3 g2 = noiseGradient(p + offset * 2.0);
+    return vec3(g2.y - g1.z,   // dN2/dy - dN1/dz
+                g0.z - g2.x,   // dN0/dz - dN2/dx
+                g1.x - g0.y);  // dN1/dx - dN0/dy
+}
+
+// ---------------------------------------------------------------------------
+// Per-type velocity integration for one substep (ticket 2 dynamics).
+// ---------------------------------------------------------------------------
+void integrateVelocity(inout Particle p, float dt, int type, vec2 spumeRestXZ) {
+    vec3 gravity = vec3(0.0, -uGravity, 0.0) * float(uEnableGravity);
+    vec3 windVec = vec3(cos(uWindDirection), 0.0, sin(uWindDirection)) * uWindSpeed;
+    vec3 wind = windVec * float(uEnableWind);
+
+    // Curl advection input: world-space position carried by the wave phase
+    // (uSimTime uses the same scaled time base as the waves, so the noise
+    // crawls with them and freezes at timeScale 0). windVec is the flow
+    // direction, independent of the wind toggle.
+    vec3 windDir = (length(windVec) > 1e-6) ? normalize(windVec)
+                                            : vec3(cos(uWindDirection), 0.0, sin(uWindDirection));
+    vec3 curlP = p.positionLife.xyz * uNoiseFrequency + windDir * uSimTime * uNoiseSpeed;
+    vec3 curl = SampleCurlNoise(curlP);
+    vec3 curlLow = (type == 2) ? SampleCurlNoise(curlP * 0.3) : vec3(0.0);
+
+    if (type == 0) {
+        // Spray: gravity + linear/quadratic drag on the wind-relative velocity,
+        // plus a small turbulence curl.
+        vec3 relV = p.velocityMaxLife.xyz - wind;
+        float relSpeed = length(relV);
+        vec3 accel = gravity
+            - (uDragLinear.x * relV + uDragQuadratic.x * relSpeed * relV) * float(uEnableDrag);
+        p.velocityMaxLife.xyz += accel * dt;
+        p.velocityMaxLife.xyz += curl * uTurbulenceStrength.x * dt * float(uEnableTurbulence);
+    } else if (type == 1) {
+        // Spume: relax toward wind + FFT surface-velocity inheritance, reduced
+        // gravity, moderate curl.
+        vec3 target = wind + sampleVelocity(spumeRestXZ) * uSurfaceInheritance.y;
+        float response = (1.0 - exp(-uDragResponse.y * dt)) * float(uEnableDrag);
+        p.velocityMaxLife.xyz = mix(p.velocityMaxLife.xyz, target, response);
+        p.velocityMaxLife.xyz += gravity * uGravityScale.y * dt;
+        p.velocityMaxLife.xyz += curl * uTurbulenceStrength.y * dt * float(uEnableTurbulence);
+    } else {
+        // Mist: relax toward wind + updraft + low-frequency curl, near-neutral
+        // buoyancy.
+        vec3 target = wind + vec3(0.0, uMistUpdraft, 0.0)
+                    + curlLow * float(uEnableTurbulence);
+        float response = (1.0 - exp(-uDragResponse.z * dt)) * float(uEnableDrag);
+        p.velocityMaxLife.xyz = mix(p.velocityMaxLife.xyz, target, response);
+        p.velocityMaxLife.xyz += gravity * uGravityScale.z * dt;
+    }
+
+    // Terminal velocity cap on all types.
+    float speed = length(p.velocityMaxLife.xyz);
+    if (speed > uMaxFallSpeed && speed > 1e-6) {
+        p.velocityMaxLife.xyz *= uMaxFallSpeed / speed;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ocean collision for one substep (spray and spume only). Returns true when
+// the particle crossed the surface and died on impact.
+// ---------------------------------------------------------------------------
+bool resolveCollision(inout Particle p, vec3 prevPos, vec3 preVel) {
+    float d0 = OceanSignedHeight(prevPos);
+    float d1 = OceanSignedHeight(p.positionLife.xyz);
+    bool crossed = d0 > uCollisionEpsilon && d1 <= uCollisionEpsilon;
+    if (!crossed) {
+        return false;
+    }
+
+    // 4 bisection iterations on t in [0,1] over mix(prev,new,t).
+    float lo = 0.0;
+    float hi = 1.0;
+    for (int i = 0; i < 4; ++i) {
+        float t = 0.5 * (lo + hi);
+        float d = OceanSignedHeight(mix(prevPos, p.positionLife.xyz, t));
+        if (d > 0.0) {
+            lo = t;
+        } else {
+            hi = t;
+        }
+    }
+    vec3 impactPos = mix(prevPos, p.positionLife.xyz, hi);
+
+    // Surface normal from the slope field at the impact rest position.
+    vec2 impactRestXZ = SolveOceanParameter(impactPos.xz);
+    vec2 slope = sampleSurface(impactRestXZ).slope;
+    vec3 normal = normalize(vec3(-slope.x, 1.0, -slope.y));
+
+    float vdotn = max(-dot(preVel, normal), 0.0);
+    float impactEnergy = uImpactMassScale * p.sizeRotationType.x
+                       * p.sizeRotationType.x * vdotn * vdotn;
+
+    // Append the impact event; roll the counter back if the ring is full.
+    uint evt = atomicAdd(counters[kImpactCount], 1u);
+    if (evt < uMaxImpactEvents) {
+        impactEvents[evt].positionEnergy = vec4(impactPos, impactEnergy);
+        impactEvents[evt].velocityType = vec4(preVel, p.sizeRotationType.z);
+    } else {
+        atomicAdd(counters[kImpactCount], 0xFFFFFFFFu);
+    }
+
+    // Inversion residual at the particle's current world xz: |worldXZ - (q +
+    // displacement(q))|. Track the running max as uint bits and mirror the
+    // float value into the particle state.
+    vec2 q = SolveOceanParameter(p.positionLife.xyz.xz);
+    vec2 dispXZ = sampleSurface(q).displacement.xz;
+    float residual = length(p.positionLife.xyz.xz - (q + dispXZ));
+    p.auxiliary.x = residual;
+    atomicMax(counters[kInvMaxRes], floatBitsToUint(residual));
+
+    return true;   // spray and spume die on impact
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle: size / rotation state for this frame, computed from the age.
+// alpha is derived in the render shader from maxLife/life — never stored here.
+// ---------------------------------------------------------------------------
+void updateLifecycle(inout Particle p) {
+    float maxLife = max(p.velocityMaxLife.w, 1e-6);
+    float age = clamp(1.0 - p.positionLife.w / maxLife, 0.0, 1.0);
+    int type = int(p.sizeRotationType.z);
+
+    float size;
+    if (type == 0) {
+        // Spray: birth burst 0.7 -> 1.0 over the first 15%, stable, then
+        // shrink to 0.8 over the last 20%.
+        if (age < 0.15) {
+            size = mix(0.7, 1.0, age / 0.15);
+        } else if (age > 0.8) {
+            size = mix(1.0, 0.8, (age - 0.8) / 0.2);
+        } else {
+            size = 1.0;
+        }
+    } else if (type == 1) {
+        // Spume: expand 0.7 -> 1.3 over the first 20%, stretch along the
+        // velocity, then shrink to 0.4 over the last 30%.
+        if (age < 0.2) {
+            size = mix(0.7, 1.3, age / 0.2);
+        } else if (age > 0.7) {
+            size = mix(1.3, 0.4, (age - 0.7) / 0.3);
+        } else {
+            size = 1.3;
+        }
+        p.sizeRotationType.y = atan(p.velocityMaxLife.xyz.z, p.velocityMaxLife.xyz.x);
+    } else {
+        // Mist: linear growth 0.5 -> 2.2.
+        size = mix(0.5, 2.2, age);
+    }
+    // The curve values are multipliers on the per-type spawn size, so the
+    // billboard stays in the emit's authored meter scale (spray ~0.04 m,
+    // spume ~0.18 m, mist ~0.9 m).
+    p.sizeRotationType.x = uBaseSize[type] * size;
+}
+
+// ---------------------------------------------------------------------------
+// Entry point.
+// ---------------------------------------------------------------------------
 void main() {
-    const uint thread = gl_GlobalInvocationID.x;
-    const uint aliveCur = counters[0];
-    if (thread >= aliveCur) {
+    uint thread = gl_GlobalInvocationID.x;
+    uint spawnCount = counters[kSpawnCount];
+
+    // --- Commit section: threads [0, spawnCount) --------------------------
+    if (thread < spawnCount) {
+        Particle request = spawnRequests[thread];
+
+        // Pop a dead slot: decrement the stack top, then read the slot stored
+        // there. If the stack was empty (top wrapped past uMaxParticles), roll
+        // the decrement back — otherwise the pointer wraps and corrupts the
+        // pool invariant under heavy spawn load.
+        uint top = atomicAdd(counters[kDeadTop], 0xFFFFFFFFu) - 1u;
+        if (top >= uMaxParticles) {
+            atomicAdd(counters[kDeadTop], 1u);   // undo the failed pop
+            return;
+        }
+        uint slot = deadListIds[top];
+
+        // Reserve an alive-next slot BEFORE writing the particle; if the pool
+        // is full, roll the popped slot back onto the dead stack.
+        uint aliveIdx = atomicAdd(counters[kAliveNext], 1u);
+        if (aliveIdx >= uMaxParticles) {
+            atomicAdd(counters[kAliveNext], 0xFFFFFFFFu);   // undo the reservation
+            uint pushTop = atomicAdd(counters[kDeadTop], 1u);
+            if (pushTop < uMaxParticles) {
+                deadListIds[pushTop] = slot;
+            }
+            return;
+        }
+
+        particles[slot] = request;
+        aliveNextIds[aliveIdx] = slot;
         return;
     }
 
-    const uint slot = inIds[thread];
+    // --- Integrate section: threads [spawnCount, spawnCount + aliveCur) ----
+    uint aliveCur = counters[kAliveCur];
+    uint idx = thread - spawnCount;
+    if (idx >= aliveCur) {
+        return;
+    }
+
+    uint slot = aliveCurIds[idx];
     Particle p = particles[slot];
+    int type = int(p.sizeRotationType.z);
 
-    // Per-type physics coefficients.
-    const float drag = uDrag[int(p.type)];
-    const float windInfluence = uWindInfluence[int(p.type)];
-    const float buoyancy = uBuoyancy[int(p.type)];
-
-    // Wind force: accelerate the particle toward the wind velocity.
-    const vec3 windVec = vec3(cos(uWindDirection), 0.0, sin(uWindDirection)) * uWindSpeed;
-    const vec3 gravity = vec3(0.0, -uGravity * buoyancy, 0.0);
-
-    // Semi-implicit Euler: velocity first, then position.
-    p.velocity.xyz += (gravity + windVec * windInfluence - p.velocity.xyz * drag)
-                      * max(uDeltaTime, 0.0);
-    // Terminal velocity cap (mist must not outrun the wind).
-    const float speed = length(p.velocity.xyz);
-    if (speed > uMaxFallSpeed && speed > 1e-6) {
-        p.velocity.xyz *= uMaxFallSpeed / speed;
-    }
-    p.position.xyz += p.velocity.xyz * max(uDeltaTime, 0.0);
-
-    p.life -= max(uDeltaTime, 0.0);
-
-    if (p.life > 0.0) {
-        particles[slot] = p;
-        const uint aliveIdx = atomicAdd(counters[1], 1u);
-        if (aliveIdx < uMaxParticles) {
-            outIds[aliveIdx] = slot;
-        }
+    // Substep decomposition (single full-frame step when disabled).
+    float frameDt = max(uFrameDt, 0.0);
+    float maxSubDt = max(uMaxSubstepDt, 1e-6);
+    float simDt;
+    int steps;
+    if (uEnableSubsteps != 0) {
+        simDt = min(frameDt, maxSubDt);
+        steps = clamp(int(ceil(frameDt / maxSubDt)), 1, max(uMaxSubsteps, 1));
     } else {
-        // Return the slot to the dead stack.
-        const uint top = atomicAdd(counters[2], 1u);
-        if (top < uMaxParticles) {
-            deadIds[top] = slot;
+        simDt = frameDt;
+        steps = 1;
+    }
+
+    // Spume samples the FFT surface velocity at its rest position, inverted
+    // once per frame (cheap).
+    vec2 spumeRestXZ = (type == 1) ? SolveOceanParameter(p.positionLife.xyz.xz)
+                                   : vec2(0.0);
+
+    bool alive = true;
+    for (int step = 0; step < steps && alive; ++step) {
+        vec3 prevPos = p.positionLife.xyz;
+        vec3 preVel = p.velocityMaxLife.xyz;
+
+        integrateVelocity(p, simDt, type, spumeRestXZ);
+        p.positionLife.xyz += p.velocityMaxLife.xyz * simDt;
+
+        if (type == 2) {
+            // Mist: no precise collision — fade out fast once underwater.
+            if (OceanSignedHeight(p.positionLife.xyz) < 0.0) {
+                p.positionLife.w = min(p.positionLife.w, 0.15);
+            }
+        } else if (uEnableCollision != 0
+                   && resolveCollision(p, prevPos, preVel)) {
+            alive = false;   // spray / spume die on impact
+            break;
+        }
+
+        p.positionLife.w -= simDt;
+        if (p.positionLife.w <= 0.0) {
+            alive = false;
+            break;
         }
     }
+
+    if (!alive) {
+        uint top = atomicAdd(counters[kDeadTop], 1u);
+        if (top < uMaxParticles) {
+            deadListIds[top] = slot;
+        }
+        return;
+    }
+
+    // --- Lifecycle: size / rotation state for this frame -------------------
+    updateLifecycle(p);
+
+    particles[slot] = p;
+    uint aliveIdx = atomicAdd(counters[kAliveNext], 1u);
+    if (aliveIdx >= uMaxParticles) {
+        atomicAdd(counters[kAliveNext], 0xFFFFFFFFu);   // undo the reservation
+        uint pushTop = atomicAdd(counters[kDeadTop], 1u);
+        if (pushTop < uMaxParticles) {
+            deadListIds[pushTop] = slot;
+        }
+        return;
+    }
+    aliveNextIds[aliveIdx] = slot;
 }

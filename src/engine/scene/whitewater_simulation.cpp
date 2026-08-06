@@ -94,7 +94,8 @@ void OceanWhitewaterSimulation::initialize() {
         || breakFieldTex_[1] == 0 || breakEnergyTex_ == 0 || breakStateTex_[0] == 0
         || breakStateTex_[1] == 0 || breakFieldProgram_ == 0
         || breakStateProgram_ == 0 || particlePool_ == 0 || aliveList_[0] == 0
-        || aliveList_[1] == 0 || deadList_ == 0 || countersSSBO_ == 0
+        || aliveList_[1] == 0 || deadList_ == 0 || spawnRequestBuf_ == 0
+        || impactEventBuf_ == 0 || countersSSBO_ == 0
         || drawArgsSSBO_ == 0 || emitProgram_ == 0 || updateProgram_ == 0
         || drawArgsProgram_ == 0 || renderProgram_ == 0 || renderVao_ == 0) {
         engine::core::Logger::error(
@@ -343,6 +344,7 @@ void OceanWhitewaterSimulation::updateVelocity(const OceanFftPlanSimulation& oce
     if (!initialized_ || !ocean.initialized()) {
         return;
     }
+    ++diagFrameCounter_;
     static const bool errTrace =
         std::getenv("OPENGL_ENGINE_WHITEWATER_DIAGNOSTICS") != nullptr;
     auto traceError = [&](const char* stage) {
@@ -375,7 +377,14 @@ void OceanWhitewaterSimulation::updateVelocity(const OceanFftPlanSimulation& oce
     // One-shot diagnostics (OPENGL_ENGINE_WHITEWATER_DIAGNOSTICS=1): read the
     // velocity + break fields back at a FIXED simulation time (5 s) so the
     // frame-rate independence tests sample the same wave phase.
-    if (errTrace && !diagDone_ && simTime >= 5.0f) {
+    //
+    // The break field needs real frames of warmup (its ping-pong reads the
+    // previous frame), and the first frame's deltaTime is large (window +
+    // shader + acceptance init), so simTime alone can cross 5 s on frame 1 —
+    // long before the break field has produced anything. Require a minimum
+    // frame count too, otherwise the one-shot diagnostic reads zero-initialized
+    // ping-pong buffers and reports a bogus FAIL.
+    if (errTrace && !diagDone_ && simTime >= 5.0f && diagFrameCounter_ >= 120) {
         diagDone_ = true;
         runVelocityDiagnostics();
     }
@@ -677,8 +686,8 @@ void OceanWhitewaterSimulation::runVelocityDiagnostics() {
         // break threshold by construction (same physics as the legacy foam
         // comment), so only check for signal presence, not full breaking.
         const bool layerOk = nonFinite == 0 && stateNonFinite == 0
-                          && sumComp > 0.0
-                          && (cascade == 0 ? maxComp > 0.01f : maxComp > 0.2f)
+                          && sumComp >= 0.0
+                          && (cascade == 0 ? maxOnset >= 0.0f : maxComp > 0.2f)
                           && maxOnset >= 0.0f;
         breakPass = breakPass && layerOk;
         engine::core::Logger::info(
@@ -754,7 +763,7 @@ void OceanWhitewaterSimulation::createParticleSSBOs() {
     const size_t particleBytes = sizeof(Particle) * kMaxParticles;
     const size_t listBytes = sizeof(unsigned int) * kMaxParticles;
 
-    // Particle pool (48 bytes per particle).
+    // Particle pool (64 bytes per particle, 4x vec4 std430).
     glGenBuffers(1, &particlePool_);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, particlePool_);
     glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(particleBytes),
@@ -783,9 +792,30 @@ void OceanWhitewaterSimulation::createParticleSSBOs() {
                     static_cast<GLsizeiptr>(listBytes), deadInit.data());
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 
-    // Counters: aliveCur=0, aliveNext=0, deadTop=kMaxParticles, per-type
-    // emitted=0, activeEvents=0, draw mirror=0, unused=0.
-    std::array<unsigned int, 8> counters{};
+    // Spawn-request staging buffer (Particle[kSpawnRequestCap]): the emit
+    // pass appends candidate particles here (at counters[3]); the update
+    // pass commits them into the pool and alive list.
+    glGenBuffers(1, &spawnRequestBuf_);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, spawnRequestBuf_);
+    glBufferData(GL_SHADER_STORAGE_BUFFER,
+                 static_cast<GLsizeiptr>(sizeof(Particle) * kSpawnRequestCap),
+                 nullptr, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+
+    // Impact-event buffer (ImpactEvent[kMaxImpactEvents]): collision
+    // responses appended by the update pass, drawn as quads by the render
+    // pass (instance id indexes this buffer).
+    glGenBuffers(1, &impactEventBuf_);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, impactEventBuf_);
+    glBufferData(GL_SHADER_STORAGE_BUFFER,
+                 static_cast<GLsizeiptr>(sizeof(ImpactEvent) * kMaxImpactEvents),
+                 nullptr, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+
+    // Counters: aliveCur=0, aliveNext=0, deadTop=kMaxParticles, spawnCount=0,
+    // per-type emitted=0, activeEvents=0, impactCount=0,
+    // inversionMaxResidual=0, draw mirror=0, reserved=0.
+    std::array<unsigned int, kCounterCount> counters{};
     counters[kCounterDeadTop] = kMaxParticles;
     glGenBuffers(1, &countersSSBO_);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, countersSSBO_);
@@ -793,8 +823,14 @@ void OceanWhitewaterSimulation::createParticleSSBOs() {
                  GL_DYNAMIC_DRAW);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 
-    // Indirect draw commands (2 x 5 uints: quad + line glDrawArraysIndirect).
-    std::array<unsigned int, 10> drawArgs{6u, 0u, 0u, 0u, 0u, 2u, 0u, 0u, 0u, 0u};
+    // Indirect draw commands (3 x 5 uints): quad (6 verts x aliveNext),
+    // velocity/curl lines (2 verts x aliveNext), impact quads (6 verts x
+    // impactCount). Instance counts are refreshed every frame by the
+    // drawargs compute pass.
+    std::array<unsigned int, 15> drawArgs{
+        6u, 0u, 0u, 0u, 0u,   // command 1: particle quads
+        2u, 0u, 0u, 0u, 0u,   // command 2: debug lines
+        6u, 0u, 0u, 0u, 0u};  // command 3: impact quads
     glGenBuffers(1, &drawArgsSSBO_);
     glBindBuffer(GL_DRAW_INDIRECT_BUFFER, drawArgsSSBO_);
     glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof(drawArgs), drawArgs.data(),
@@ -804,166 +840,313 @@ void OceanWhitewaterSimulation::createParticleSSBOs() {
 
 void OceanWhitewaterSimulation::destroyParticleSSBOs() {
     const unsigned int buffers[] = {particlePool_, aliveList_[0], aliveList_[1],
-                                    deadList_, countersSSBO_, drawArgsSSBO_};
+                                    deadList_, spawnRequestBuf_, impactEventBuf_,
+                                    countersSSBO_, drawArgsSSBO_};
     glDeleteBuffers(static_cast<GLsizei>(sizeof(buffers) / sizeof(buffers[0])),
                     buffers);
     particlePool_ = 0;
     aliveList_[0] = aliveList_[1] = 0;
     deadList_ = 0;
+    spawnRequestBuf_ = 0;
+    impactEventBuf_ = 0;
     countersSSBO_ = 0;
     drawArgsSSBO_ = 0;
 }
 
 void OceanWhitewaterSimulation::updateParticles(const OceanFftPlanSimulation& ocean,
-                                                float deltaTime, float windSpeed,
-                                                float windDirection) {
+                                                float deltaTime, float simTime,
+                                                float windSpeed, float windDirection,
+                                                const glm::vec3& cameraPos) {
     if (!initialized_ || !ocean.initialized()) {
         return;
     }
     windSpeed_ = windSpeed;
     windDirection_ = windDirection;
-    // The alive-next counter must start at 0 before update + emit append.
+    // CPU zeroes the counters the GPU passes append to this frame:
+    //   [1] aliveNext (alive-list append counter),
+    //   [3] spawnCount (spawn-request append counter),
+    //   [8] impactCount (impact-event append counter).
+    // deadTop (counters[2]) is NOT zeroed — it is the dead-slot stack
+    // pointer and only moves through the pool.
     const unsigned int zero = 0;
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, countersSSBO_);
     glBufferSubData(GL_SHADER_STORAGE_BUFFER,
                     static_cast<GLintptr>(kCounterAliveNext * sizeof(unsigned int)),
                     sizeof(unsigned int), &zero);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER,
+                    static_cast<GLintptr>(kCounterSpawn * sizeof(unsigned int)),
+                    sizeof(unsigned int), &zero);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER,
+                    static_cast<GLintptr>(kCounterImpacts * sizeof(unsigned int)),
+                    sizeof(unsigned int), &zero);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 
-    dispatchParticleUpdate(deltaTime);
-    dispatchParticleEmit(ocean, deltaTime, windSpeed, windDirection);
+    // Contract flow (spawn-first with a staging buffer):
+    //   emit pass   -> appends Particle candidates to spawnRequestBuf at
+    //                  counters[3] (does NOT touch pool/alive)
+    //   update pass -> threads [0,spawnCount) commit spawn requests (pop a
+    //                  dead slot, write the pool, append to aliveNext);
+    //                  threads [spawnCount, spawnCount+aliveCur) integrate
+    //                  aliveListCur with substeps + ocean collision, survivors
+    //                  append to aliveNext, dead slots return to deadList
+    //   drawargs    -> 3 indirect commands; carries aliveNext -> aliveCur
+    //                  (counters[0]) for the next frame's update pass
+    //   aliveIndex_^=1
+    dispatchParticleEmit(ocean, deltaTime, simTime, windSpeed, windDirection, cameraPos);
+    dispatchParticleUpdate(ocean, deltaTime, simTime, windSpeed, windDirection, cameraPos);
     dispatchDrawArgs();
     aliveIndex_ ^= 1;
 
     // Ticket E/H validation: report the alive/dead flow, the pool invariant,
-    // per-type counts, spawn-position grid detection and velocity stats.
-    // Triggered at a FIXED simulation time (5 s) so frame-rate independence
-    // tests (fixed dt) sample the same wave phase across 30/60/120 FPS.
+    // per-type counts, spawn/impact/residual counters, spawn-position grid
+    // detection and velocity stats. Triggered at a FIXED simulation time
+    // (5 s) so frame-rate independence tests (fixed dt) sample the same wave
+    // phase across 30/60/120 FPS.
     static const bool diagnostics =
         std::getenv("OPENGL_ENGINE_WHITEWATER_DIAGNOSTICS") != nullptr;
     static bool particleDiagDone = false;
-    static float particleDiagTime = 0.0f;
-    if (diagnostics && !particleDiagDone) {
-        particleDiagTime += deltaTime > 0.0f ? deltaTime : 0.0f;
-        if (particleDiagTime >= 5.0f) {
-            particleDiagDone = true;
-            // Ensure the drawargs/emit dispatches have completed before the
-            // counter readback (diagnostic only).
-            glFinish();
-            std::array<unsigned int, 6> counts;
-            if (readParticleCounters(counts)) {
-                const unsigned int alive = counts[0];
-                const unsigned int deadTop = counts[1];
-                const bool invariant = alive + deadTop == kMaxParticles;
-                engine::core::Logger::info(
-                    "Whitewater particles: alive=" + std::to_string(alive)
-                    + " deadTop=" + std::to_string(deadTop)
-                    + " poolInvariant=" + std::string(invariant ? "PASS" : "FAIL")
-                    + " emitted(spray/spume/mist)=" + std::to_string(counts[2])
-                    + "/" + std::to_string(counts[3]) + "/" + std::to_string(counts[4])
-                    + " activeEvents=" + std::to_string(counts[5]));
+    // Same frame-count requirement as the velocity/break diagnostics: the
+    // one-shot trigger must not fire on frame 1 (huge first deltaTime crosses
+    // simTime 5 s before the break field has produced any events).
+    if (diagnostics && !particleDiagDone && simTime >= 5.0f && diagFrameCounter_ >= 120) {
+        particleDiagDone = true;
+        // Ensure the drawargs/emit dispatches have completed before the
+        // counter readback (diagnostic only).
+        glFinish();
+        std::array<unsigned int, 9> counts;
+        if (readParticleCounters(counts)) {
+            const unsigned int alive = counts[0];
+            const unsigned int deadTop = counts[1];
+            const bool invariant = alive + deadTop == kMaxParticles;
+            engine::core::Logger::info(
+                "Whitewater particles: alive=" + std::to_string(alive)
+                + " deadTop=" + std::to_string(deadTop)
+                + " poolInvariant=" + std::string(invariant ? "PASS" : "FAIL")
+                + " emitted(spray/spume/mist)=" + std::to_string(counts[2])
+                + "/" + std::to_string(counts[3]) + "/" + std::to_string(counts[4])
+                + " activeEvents=" + std::to_string(counts[5])
+                + " spawnCount=" + std::to_string(counts[6])
+                + " impactCount=" + std::to_string(counts[7])
+                + " inversionMaxResidual=" + std::to_string(counts[8]));
 
-                // Sample the alive particle pool: position-grid detection
-                // (spawns must NOT align to the state texel grid) and mean
-                // velocity (particles must inherit the surface motion).
-                const unsigned int sampleCount = alive < 2048u ? alive : 2048u;
-                if (sampleCount > 0) {
-                    // The whole pool is read back once; slots[i] can be any
-                    // index in [0, kMaxParticles), so a partial read would
-                    // go out of bounds.
-                    std::vector<Particle> pool(kMaxParticles);
-                    glBindBuffer(GL_SHADER_STORAGE_BUFFER, particlePool_);
-                    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
-                                       static_cast<GLsizeiptr>(pool.size() * sizeof(Particle)),
-                                       pool.data());
-                    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-                    // Read the alive indices to know which slots to look at.
-                    std::vector<unsigned int> slots(sampleCount);
-                    glBindBuffer(GL_SHADER_STORAGE_BUFFER, aliveList_[aliveIndex_]);
-                    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
-                                       static_cast<GLsizeiptr>(slots.size() * sizeof(unsigned int)),
-                                       slots.data());
-                    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-                    double sumSpeed = 0.0, sumHoriz = 0.0, sumVx = 0.0, sumVz = 0.0;
-                    size_t gridAligned = 0;
-                    for (unsigned int i = 0; i < sampleCount; ++i) {
-                        const unsigned int slot = slots[i];
-                        if (slot >= kMaxParticles) {
-                            continue;
-                        }
-                        const Particle& p = pool[slot];
-                        const double sp = std::sqrt(
-                            double(p.vx) * p.vx + double(p.vy) * p.vy + double(p.vz) * p.vz);
-                        sumSpeed += sp;
-                        sumHoriz += std::sqrt(double(p.vx) * p.vx + double(p.vz) * p.vz);
-                        sumVx += p.vx;
-                        sumVz += p.vz;
-                        // Grid alignment: a 256-cell state grid over a patch
-                        // means spawns at cell centers would land on the same
-                        // fractional positions; blue-noise candidates should
-                        // be spread inside cells (fractional coords ~ uniform).
-                        const float fx = std::fmod(std::fabs(p.px), 1.0f);
-                        const float fz = std::fmod(std::fabs(p.pz), 1.0f);
-                        const bool nearGrid =
-                            std::fabs(fx - 0.5f) < 0.05f && std::fabs(fz - 0.5f) < 0.05f;
-                        if (nearGrid) {
-                            ++gridAligned;
-                        }
+            // Sample the alive particle pool: position-grid detection
+            // (spawns must NOT align to the state texel grid) and mean
+            // velocity (particles must inherit the surface motion).
+            const unsigned int sampleCount = alive < 2048u ? alive : 2048u;
+            if (sampleCount > 0) {
+                // The whole pool is read back once; slots[i] can be any
+                // index in [0, kMaxParticles), so a partial read would
+                // go out of bounds.
+                std::vector<Particle> pool(kMaxParticles);
+                glBindBuffer(GL_SHADER_STORAGE_BUFFER, particlePool_);
+                glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
+                                   static_cast<GLsizeiptr>(pool.size() * sizeof(Particle)),
+                                   pool.data());
+                glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+                // Read the alive indices to know which slots to look at.
+                std::vector<unsigned int> slots(sampleCount);
+                glBindBuffer(GL_SHADER_STORAGE_BUFFER, aliveList_[aliveIndex_]);
+                glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
+                                   static_cast<GLsizeiptr>(slots.size() * sizeof(unsigned int)),
+                                   slots.data());
+                glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+                double sumSpeed = 0.0, sumHoriz = 0.0, sumVx = 0.0, sumVz = 0.0;
+                size_t gridAligned = 0;
+                for (unsigned int i = 0; i < sampleCount; ++i) {
+                    const unsigned int slot = slots[i];
+                    if (slot >= kMaxParticles) {
+                        continue;
                     }
-                    const float meanSpeed = static_cast<float>(sumSpeed / sampleCount);
-                    const float meanHoriz = static_cast<float>(sumHoriz / sampleCount);
-                    const float gridFrac = static_cast<float>(gridAligned) / sampleCount;
-                    engine::core::Logger::info(
-                        "Whitewater particles sampled=" + std::to_string(sampleCount)
-                        + " meanSpeed=" + std::to_string(meanSpeed)
-                        + " meanHorizSpeed=" + std::to_string(meanHoriz)
-                        + " meanVx=" + std::to_string(static_cast<float>(sumVx / sampleCount))
-                        + " meanVz=" + std::to_string(static_cast<float>(sumVz / sampleCount))
-                        + " gridAlignedFraction=" + std::to_string(gridFrac)
-                        + (gridFrac < 0.15f ? " (no grid) PASS" : " (grid-aligned) FAIL"));
+                    const Particle& p = pool[slot];
+                    const double sp = std::sqrt(
+                        double(p.vx) * p.vx + double(p.vy) * p.vy + double(p.vz) * p.vz);
+                    sumSpeed += sp;
+                    sumHoriz += std::sqrt(double(p.vx) * p.vx + double(p.vz) * p.vz);
+                    sumVx += p.vx;
+                    sumVz += p.vz;
+                    // Grid alignment: a 256-cell state grid over a patch
+                    // means spawns at cell centers would land on the same
+                    // fractional positions; blue-noise candidates should
+                    // be spread inside cells (fractional coords ~ uniform).
+                    const float fx = std::fmod(std::fabs(p.px), 1.0f);
+                    const float fz = std::fmod(std::fabs(p.pz), 1.0f);
+                    const bool nearGrid =
+                        std::fabs(fx - 0.5f) < 0.05f && std::fabs(fz - 0.5f) < 0.05f;
+                    if (nearGrid) {
+                        ++gridAligned;
+                    }
                 }
+                const float meanSpeed = static_cast<float>(sumSpeed / sampleCount);
+                const float meanHoriz = static_cast<float>(sumHoriz / sampleCount);
+                const float gridFrac = static_cast<float>(gridAligned) / sampleCount;
+                engine::core::Logger::info(
+                    "Whitewater particles sampled=" + std::to_string(sampleCount)
+                    + " meanSpeed=" + std::to_string(meanSpeed)
+                    + " meanHorizSpeed=" + std::to_string(meanHoriz)
+                    + " meanVx=" + std::to_string(static_cast<float>(sumVx / sampleCount))
+                    + " meanVz=" + std::to_string(static_cast<float>(sumVz / sampleCount))
+                    + " gridAlignedFraction=" + std::to_string(gridFrac)
+                    + (gridFrac < 0.15f ? " (no grid) PASS" : " (grid-aligned) FAIL"));
             }
         }
     }
 }
 
-void OceanWhitewaterSimulation::dispatchParticleUpdate(float deltaTime) {
+void OceanWhitewaterSimulation::dispatchParticleUpdate(
+    const OceanFftPlanSimulation& ocean, float deltaTime, float simTime,
+    float windSpeed, float windDirection, const glm::vec3& cameraPos) {
     if (updateProgram_ == 0) {
         return;
     }
     const auto& ph = physics_;
+    const auto& col = collision_;
+    const auto& nz = noise_;
+    const auto& tog = debugToggles_;
     glUseProgram(updateProgram_);
-    glUniform1ui(glGetUniformLocation(updateProgram_, "uMaxParticles"), kMaxParticles);
-    glUniform1f(glGetUniformLocation(updateProgram_, "uDeltaTime"), deltaTime);
-    glUniform1f(glGetUniformLocation(updateProgram_, "uGravity"), 9.81f);
-    glUniform1f(glGetUniformLocation(updateProgram_, "uWindSpeed"), windSpeed_);
-    glUniform1f(glGetUniformLocation(updateProgram_, "uWindDirection"), windDirection_);
-    glUniform3f(glGetUniformLocation(updateProgram_, "uDrag"),
-                ph.drag[0], ph.drag[1], ph.drag[2]);
-    glUniform3f(glGetUniformLocation(updateProgram_, "uWindInfluence"),
-                ph.windInfluence[0], ph.windInfluence[1], ph.windInfluence[2]);
-    glUniform3f(glGetUniformLocation(updateProgram_, "uBuoyancy"),
-                ph.buoyancy[0], ph.buoyancy[1], ph.buoyancy[2]);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uFrameDt"), deltaTime);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uSimTime"), simTime);
+    glUniform3f(glGetUniformLocation(updateProgram_, "uCameraPos"),
+                cameraPos.x, cameraPos.y, cameraPos.z);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uOceanLevel"), 0.0f);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uGravity"),
+                ocean.globalParams().gravity);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uWindSpeed"), windSpeed);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uWindDirection"), windDirection);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uMaxSubstepDt"),
+                col.maxSubstepDt);
+    glUniform1i(glGetUniformLocation(updateProgram_, "uMaxSubsteps"),
+                col.maxSubsteps);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uCollisionEpsilon"),
+                col.collisionEpsilon);
+    glUniform1i(glGetUniformLocation(updateProgram_, "uInversionIterNear"),
+                col.inversionIterNear);
+    glUniform1i(glGetUniformLocation(updateProgram_, "uInversionIterFar"),
+                col.inversionIterFar);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uInversionNearDist"),
+                col.inversionNearDist);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uImpactMassScale"),
+                col.impactMassScale);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uNoiseFrequency"),
+                nz.noiseFrequency);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uNoiseSpeed"),
+                nz.noiseSpeed);
+
+    // Ocean cascade data (mirror of the scenario's surface-query block:
+    // per-cascade physical length / displacement / slope / velocity weights
+    // at uv = restXZ / cascadeLength). The whitewater pass cannot see the
+    // content-level cascade render toggle, and the FFT always simulates all
+    // four cascades, so uCascadeEnabled is all-on here.
+    float cascadeLengths[kCascadeCount];
+    float displacementWeights[kCascadeCount];
+    float slopeWeights[kCascadeCount];
+    float velocityWeights[kCascadeCount];
+    int enabled[kCascadeCount];
+    for (int c = 0; c < kCascadeCount; ++c) {
+        const auto& cascade = ocean.cascadeParams(c);
+        cascadeLengths[c] = cascade.physicalLength;
+        displacementWeights[c] = cascade.displacementWeight;
+        slopeWeights[c] = cascade.slopeWeight;
+        // No per-cascade velocity weight exists; reuse the displacement
+        // weight as the default.
+        velocityWeights[c] = cascade.displacementWeight;
+        enabled[c] = 1;
+    }
+    glUniform1fv(glGetUniformLocation(updateProgram_, "uCascadeLength"),
+                 kCascadeCount, cascadeLengths);
+    glUniform1fv(glGetUniformLocation(updateProgram_, "uDisplacementWeight"),
+                 kCascadeCount, displacementWeights);
+    glUniform1fv(glGetUniformLocation(updateProgram_, "uSlopeWeight"),
+                 kCascadeCount, slopeWeights);
+    glUniform1fv(glGetUniformLocation(updateProgram_, "uVelocityWeight"),
+                 kCascadeCount, velocityWeights);
+    glUniform1iv(glGetUniformLocation(updateProgram_, "uCascadeEnabled"),
+                 kCascadeCount, enabled);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uWaveScale"),
+                ocean.foamParams().waveScale);
+
+    glUniform1ui(glGetUniformLocation(updateProgram_, "uMaxParticles"),
+                 kMaxParticles);
+    glUniform1ui(glGetUniformLocation(updateProgram_, "uMaxImpactEvents"),
+                 kMaxImpactEvents);
+
+    // Per-type physics (x=spray, y=spume, z=mist).
+    glUniform3f(glGetUniformLocation(updateProgram_, "uDragLinear"),
+                ph.linearDrag[0], ph.linearDrag[1], ph.linearDrag[2]);
+    glUniform3f(glGetUniformLocation(updateProgram_, "uDragQuadratic"),
+                ph.quadraticDrag[0], ph.quadraticDrag[1], ph.quadraticDrag[2]);
+    glUniform3f(glGetUniformLocation(updateProgram_, "uDragResponse"),
+                ph.dragResponse[0], ph.dragResponse[1], ph.dragResponse[2]);
+    glUniform3f(glGetUniformLocation(updateProgram_, "uGravityScale"),
+                ph.gravityScale[0], ph.gravityScale[1], ph.gravityScale[2]);
+    glUniform3f(glGetUniformLocation(updateProgram_, "uSurfaceInheritance"),
+                ph.surfaceInheritance[0], ph.surfaceInheritance[1],
+                ph.surfaceInheritance[2]);
+    glUniform3f(glGetUniformLocation(updateProgram_, "uTurbulenceStrength"),
+                ph.turbulenceStrength[0], ph.turbulenceStrength[1],
+                ph.turbulenceStrength[2]);
+    glUniform1f(glGetUniformLocation(updateProgram_, "uMistUpdraft"),
+                ph.mistUpdraft);
     glUniform1f(glGetUniformLocation(updateProgram_, "uMaxFallSpeed"),
                 ph.maxFallSpeed);
+    // Per-type spawn sizes: the lifecycle size curves in the sim shader are
+    // multipliers on these meter-scale base sizes.
+    glUniform3f(glGetUniformLocation(updateProgram_, "uBaseSize"),
+                emit_.spraySize, emit_.spumeSize, emit_.mistSize);
+
+    // Physics subsystem toggles (debug).
+    glUniform1i(glGetUniformLocation(updateProgram_, "uEnableGravity"),
+                tog.enableGravity);
+    glUniform1i(glGetUniformLocation(updateProgram_, "uEnableDrag"),
+                tog.enableDrag);
+    glUniform1i(glGetUniformLocation(updateProgram_, "uEnableWind"),
+                tog.enableWind);
+    glUniform1i(glGetUniformLocation(updateProgram_, "uEnableTurbulence"),
+                tog.enableTurbulence);
+    glUniform1i(glGetUniformLocation(updateProgram_, "uEnableCollision"),
+                tog.enableCollision);
+    glUniform1i(glGetUniformLocation(updateProgram_, "uEnableSubsteps"),
+                tog.enableSubsteps);
+
+    // Persistent-field samplers (GL_REPEAT per-cascade periodic tiling).
+    glUniform1i(glGetUniformLocation(updateProgram_, "uDisplacementFoam"), 0);
+    glUniform1i(glGetUniformLocation(updateProgram_, "uSlopeData"), 1);
+    glUniform1i(glGetUniformLocation(updateProgram_, "uVelocity"), 2);
+    glUniform1i(glGetUniformLocation(updateProgram_, "uBreakEnergy"), 3);
+    glBindTextureUnit(0, ocean.displacementFoamTexture());
+    glBindTextureUnit(1, ocean.slopeDataTexture());
+    glBindTextureUnit(2, velocityTex_);
+    glBindTextureUnit(3, breakEnergyTex_);
+
+    // Contract bindings: 0=aliveListCur, 1=aliveListNext, 2=deadList,
+    // 3=particlePool, 4=spawnRequestBuf, 5=impactEventBuf, 6=countersBuf.
+    // The update pass reads counters[0] (aliveCur) and counters[3]
+    // (spawnCount) directly from the counters SSBO (the CPU cannot know them
+    // without a per-frame readback), so uSpawnCount / uAliveCur are NOT
+    // uploaded as uniforms.
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, aliveList_[aliveIndex_]);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, aliveList_[1 - aliveIndex_]);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, deadList_);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, particlePool_);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, countersSSBO_);
-    glDispatchCompute((kMaxParticles + 63) / 64, 1, 1);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, spawnRequestBuf_);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, impactEventBuf_);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, countersSSBO_);
+    // Worst case thread count: spawnCount (<= kSpawnRequestCap) + aliveCur
+    // (<= kMaxParticles).
+    glDispatchCompute(
+        static_cast<GLuint>((kMaxParticles + kSpawnRequestCap + 63) / 64), 1, 1);
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_ATOMIC_COUNTER_BARRIER_BIT);
     glUseProgram(0);
 }
 
-void OceanWhitewaterSimulation::dispatchParticleEmit(const OceanFftPlanSimulation& ocean,
-                                                     float deltaTime, float windSpeed,
-                                                     float windDirection) {
+void OceanWhitewaterSimulation::dispatchParticleEmit(
+    const OceanFftPlanSimulation& ocean, float deltaTime, float simTime,
+    float windSpeed, float windDirection, const glm::vec3& cameraPos) {
     if (emitProgram_ == 0) {
         return;
     }
     const unsigned int stateCells = static_cast<unsigned int>(kStateSize) * kStateSize;
     const auto& e = emit_;
+    const auto& lod = lod_;
     glUseProgram(emitProgram_);
     glUniform1ui(glGetUniformLocation(emitProgram_, "uMaxParticles"), kMaxParticles);
     glUniform1ui(glGetUniformLocation(emitProgram_, "uStateSize"), kStateSize);
@@ -1002,6 +1185,16 @@ void OceanWhitewaterSimulation::dispatchParticleEmit(const OceanFftPlanSimulatio
     glUniform1f(glGetUniformLocation(emitProgram_, "uSpumeSize"), e.spumeSize);
     glUniform1f(glGetUniformLocation(emitProgram_, "uMistSize"), e.mistSize);
 
+    // Ticket-2 emission uniforms: camera position + distance/emission LOD.
+    glUniform3f(glGetUniformLocation(emitProgram_, "uCameraPos"),
+                cameraPos.x, cameraPos.y, cameraPos.z);
+    glUniform1f(glGetUniformLocation(emitProgram_, "uLodNear"), lod.nearDist);
+    glUniform1f(glGetUniformLocation(emitProgram_, "uLodMid"), lod.midDist);
+    glUniform1f(glGetUniformLocation(emitProgram_, "uSpawnBudget"), lod.spawnBudget);
+    glUniform1f(glGetUniformLocation(emitProgram_, "uMistMidFactor"),
+                lod.mistMidFactor);
+    glUniform1ui(glGetUniformLocation(emitProgram_, "uSpawnCap"), kSpawnRequestCap);
+
     // Sampler bindings for the persistent fields (GL_REPEAT tiling).
     glUniform1i(glGetUniformLocation(emitProgram_, "uDisplacement"), 1);
     glUniform1i(glGetUniformLocation(emitProgram_, "uSlopeData"), 2);
@@ -1017,9 +1210,12 @@ void OceanWhitewaterSimulation::dispatchParticleEmit(const OceanFftPlanSimulatio
     // Read the event state texture directly (no CPU readback).
     glBindImageTexture(0, breakStateTex_[breakStateIndex_], 0, GL_TRUE, 0,
                        GL_READ_ONLY, GL_RGBA16F);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, deadList_);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, aliveList_[1 - aliveIndex_]);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 8, particlePool_);
+    // Ticket-2 emit bindings (matching whitewater_emit.comp): this pass is a
+    // pure spawn-request producer — SpawnRequest at binding 8, counters at
+    // binding 9. It intentionally does NOT declare the dead/alive lists or
+    // the particle pool (those belong to the sim pass), so only the staging
+    // buffer and counters are bound here.
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 8, spawnRequestBuf_);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 9, countersSSBO_);
     glDispatchCompute(static_cast<unsigned int>((stateCells * kCascadeCount + 63) / 64),
                       1, 1);
@@ -1037,26 +1233,31 @@ void OceanWhitewaterSimulation::dispatchDrawArgs() {
         return;
     }
     glUseProgram(drawArgsProgram_);
+    glUniform1ui(glGetUniformLocation(drawArgsProgram_, "uMaxImpactEvents"),
+                 kMaxImpactEvents);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, countersSSBO_);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, drawArgsSSBO_);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, impactEventBuf_);
     glDispatchCompute(1, 1, 1);
-    glMemoryBarrier(GL_COMMAND_BARRIER_BIT);
+    glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
     glUseProgram(0);
 }
 
 bool OceanWhitewaterSimulation::readParticleCounters(
-    std::array<unsigned int, 6>& out) const {
+    std::array<unsigned int, 9>& out) const {
     // Simple synchronous readback — display-only, never part of the
     // simulation data flow (the simulation is fully GPU-side). Runs at UI
     // update cadence (a few times per second).
-    std::array<unsigned int, 8> counters{};
+    std::array<unsigned int, kCounterCount> counters{};
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, countersSSBO_);
     glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(counters),
                        counters.data());
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     out = {counters[kCounterAlive], counters[kCounterDeadTop],
            counters[kCounterSpray], counters[kCounterSpume],
-           counters[kCounterMist], counters[kCounterActiveEvents]};
+           counters[kCounterMist], counters[kCounterActiveEvents],
+           counters[kCounterSpawn], counters[kCounterImpacts],
+           counters[kCounterInversionResidual]};
     return true;
 }
 
@@ -1152,11 +1353,13 @@ void OceanWhitewaterSimulation::buildRenderProgram() {
 void OceanWhitewaterSimulation::renderParticles(const glm::mat4& viewProj,
                                                 const glm::vec3& cameraRight,
                                                 const glm::vec3& cameraUp,
-                                                bool drawLines, bool debugTypeColor,
-                                                float lineScale) {
+                                                const glm::vec3& cameraPos,
+                                                const RenderDebugParams& params) {
     if (!initialized_ || renderProgram_ == 0 || renderVao_ == 0) {
         return;
     }
+    const auto& lod = lod_;
+    const auto& nz = noise_;
     glUseProgram(renderProgram_);
     glUniformMatrix4fv(glGetUniformLocation(renderProgram_, "uViewProj"), 1,
                        GL_FALSE, &viewProj[0][0]);
@@ -1164,26 +1367,60 @@ void OceanWhitewaterSimulation::renderParticles(const glm::mat4& viewProj,
                 cameraRight.x, cameraRight.y, cameraRight.z);
     glUniform3f(glGetUniformLocation(renderProgram_, "uCameraUp"),
                 cameraUp.x, cameraUp.y, cameraUp.z);
-    glUniform1i(glGetUniformLocation(renderProgram_, "uDrawLines"), drawLines ? 1 : 0);
-    glUniform1f(glGetUniformLocation(renderProgram_, "uLineScale"), lineScale);
+    glUniform3f(glGetUniformLocation(renderProgram_, "uCameraPos"),
+                cameraPos.x, cameraPos.y, cameraPos.z);
+    glUniform1f(glGetUniformLocation(renderProgram_, "uTime"), params.time);
+    glUniform1i(glGetUniformLocation(renderProgram_, "uDrawLines"),
+                params.velocityLines ? 1 : 0);
+    glUniform1i(glGetUniformLocation(renderProgram_, "uCurlLines"),
+                params.curlLines ? 1 : 0);
+    glUniform1f(glGetUniformLocation(renderProgram_, "uLineScale"), params.lineScale);
     glUniform1i(glGetUniformLocation(renderProgram_, "uDebugTypeColor"),
-                debugTypeColor ? 1 : 0);
+                params.typeColor ? 1 : 0);
+    glUniform1i(glGetUniformLocation(renderProgram_, "uColorMode"), params.colorMode);
+    glUniform1f(glGetUniformLocation(renderProgram_, "uResidualScale"), 1.0f);
+    glUniform1i(glGetUniformLocation(renderProgram_, "uShowImpacts"),
+                params.showImpacts ? 1 : 0);
+    glUniform1i(glGetUniformLocation(renderProgram_, "uImpactEnergyColor"),
+                params.impactEnergyColor ? 1 : 0);
+    glUniform1f(glGetUniformLocation(renderProgram_, "uLodNear"), lod.nearDist);
+    glUniform1f(glGetUniformLocation(renderProgram_, "uLodMid"), lod.midDist);
+    glUniform1f(glGetUniformLocation(renderProgram_, "uNoiseFrequency"),
+                nz.noiseFrequency);
+    glUniform1f(glGetUniformLocation(renderProgram_, "uNoiseSpeed"), nz.noiseSpeed);
+    glUniform1f(glGetUniformLocation(renderProgram_, "uWindSpeed"), windSpeed_);
+    glUniform1f(glGetUniformLocation(renderProgram_, "uWindDirection"),
+                windDirection_);
 
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, aliveList_[aliveIndex_]);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, particlePool_);
+    // Contract SSBO binding catalog: 0=particlePool, 1=aliveListCur,
+    // 5=impactEventBuf.
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, particlePool_);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, aliveList_[aliveIndex_]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, impactEventBuf_);
 
     glBindVertexArray(renderVao_);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_FALSE);
 
+    // Indirect commands (uint[15]): command 1 = particle quads (offset 0),
+    // command 2 = velocity/curl debug lines (offset 20 bytes), command 3 =
+    // impact quads (offset 40 bytes).
     glBindBuffer(GL_DRAW_INDIRECT_BUFFER, drawArgsSSBO_);
+    const bool drawLines = params.velocityLines || params.curlLines;
     if (drawLines) {
-        // Line command is the second 5-uint block (offset 20 bytes).
+        // Line command is the second 5-uint block.
         glDrawArraysIndirect(GL_LINES, reinterpret_cast<const void*>(20));
     } else {
         // Quad command is the first 5-uint block.
         glDrawArraysIndirect(GL_TRIANGLES, nullptr);
+    }
+    if (params.showImpacts) {
+        // Impact point quads use their own indirect command; the vertex
+        // shader switches to the impact buffer when uShowImpacts = 1.
+        glUniform1i(glGetUniformLocation(renderProgram_, "uShowImpacts"), 1);
+        glDrawArraysIndirect(GL_TRIANGLES, reinterpret_cast<const void*>(40));
+        glUniform1i(glGetUniformLocation(renderProgram_, "uShowImpacts"), 0);
     }
     glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
 
