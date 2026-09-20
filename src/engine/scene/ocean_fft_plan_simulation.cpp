@@ -177,27 +177,14 @@ void OceanFftPlanSimulation::initialize() {
     buildUpdateProgram();
     buildPackDisplaceProgram();
     buildAssembleProgram();
+    buildFoamProgram();
+    buildFoamSourceProgram();
     buildFftProgram();
     buildVisualProgram();
     engine::core::Logger::info("OceanFftPlanSimulation: programs built.");
 
-    // Per-cascade foam contribution weights (plan section 29), rebalanced
-    // for the C3/C2 foam-carrier model (Metis pre-solved): foam births
-    // from wave compression (J < thr in assemble.comp), and ONLY the
-    // short cascades can compress — J swings ~ lambda*sigma*k, so C0/C1
-    // (k too small) never fold and their foam weights are RESIDUAL only
-    // (dead weight otherwise — expect NO foam from the long swells).
-    //   C3 0.8 -> 1.0: PRIMARY foam carrier — its J dips below the 0.8
-    //     threshold at the default sea state (seaGate open).
-    //   C2 0.9 -> 1.0: secondary carrier — storm-state white bands.
-        //   C0 0.6 -> 0.4: lowered — C0 never compresses, the weight was
-        //     spinning empty.
-        //   C1 0.3: kept — C1 also never compresses (~0.03 J swings, below
-        //     any threshold), so raising it would be wasted work.
-        //   C3 1.0 -> 0.6: saturation guard — addRate 20 (foamAddRate) puts
-        //     C3's steady T* at 6.25 (saturated); 0.6 keeps the C3 foam band
-        //     from whitening the whole surface.
-        constexpr float kFoamWeights[kCascadeCount] = {0.4f, 0.3f, 1.0f, 0.6f};
+    // Legacy parameter-buffer values; combined foam does not use these weights.
+    constexpr float kFoamWeights[kCascadeCount] = {0.4f, 0.3f, 1.0f, 0.6f};
 
     // Per-cascade physical coverage (plan section 4).
     for (int c = 0; c < kCascadeCount; ++c) {
@@ -468,6 +455,14 @@ void OceanFftPlanSimulation::shutdown() {
         glDeleteProgram(assembleProgram_);
         assembleProgram_ = 0;
     }
+    if (foamSourceProgram_ != 0) {
+        glDeleteProgram(foamSourceProgram_);
+        foamSourceProgram_ = 0;
+    }
+    if (foamProgram_ != 0) {
+        glDeleteProgram(foamProgram_);
+        foamProgram_ = 0;
+    }
     if (fftProgram_ != 0) {
         glDeleteProgram(fftProgram_);
         fftProgram_ = 0;
@@ -522,25 +517,15 @@ void OceanFftPlanSimulation::update(float time, float deltaTime) {
     //   shader, result in fftWorkB_) -> assemble into displacementFoam and
     //   slopeData -> mipmaps (plan section 30).
     if (packDisplaceProgram_ != 0 && assembleProgram_ != 0 && fftProgram_ != 0
+        && foamProgram_ != 0 && foamSourceAreaTex_ != 0
         && foamTex_[0] != 0 && foamTex_[1] != 0) {
         dispatchPackDisplacements();
         runFFT2D(fourierDataTex_, fftWorkB_, kFftSize, kLog2FftSize, kPackedSlices);
-        // simTime = scaled absolute time: the same time base as the wave
-        // phase evolution, so the jitter crawls with the waves and freezes
-        // when timeScale is 0.
-        dispatchAssembleMaps(time * global_.timeScale, deltaTime);
-        // mipmap generation reads level 0 written by the image store; make
-        // sure the write is visible before the driver performs the downsample.
-        glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+        dispatchAssembleMaps();
+        glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
         glGenerateTextureMipmap(displacementFoamTex_);
         glGenerateTextureMipmap(slopeDataTex_);
-        // Flip the foam ping-pong pair, then build mips on the FRESHLY
-        // WRITTEN buffer only — the prev buffer is sampled at level 0 via
-        // imageLoad, so its stale mips are never read. The flip stays inside
-        // this guard: if assemble ever fails to compile, the index must not
-        // desync from the actual write target.
-        foamIndex_ ^= 1;
-        glGenerateTextureMipmap(foamTex_[foamIndex_]);
+        glGenerateTextureMipmap(foamDerivativesTex_);
     }
 
     // Phase 7 acceptance: packing/assemble diagnostics (one-shot). Must run
@@ -583,8 +568,8 @@ void OceanFftPlanSimulation::update(float time, float deltaTime) {
     }
 
     // Optional delayed foam readback. Triggered at a FIXED simulation time
-    // (60 s), not a frame count: with the same sea state and seed the wave
-    // phase at t=60 s is deterministic, so the statistics are reproducible
+    // (20 s), not a frame count: with the same sea state and seed the wave
+    // phase at t=20 s is deterministic, so the statistics are reproducible
     // across runs (a frame-count trigger samples different wave phases each
     // run because the startup acceptance tests take variable wall time).
     {
@@ -803,29 +788,43 @@ void OceanFftPlanSimulation::createTextures() {
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
 
-    // --- foam ping-pong: two 1024x1024x4 RGBA16F arrays + mip chain --------
-    // Material foam field. R=active, G=Jacobian area, B=breaker signal,
-    // A=residual. Render samples mips; assemble reads level 0 only.
+    // Birth source and 3D surface area, written once before foam substeps.
+    glGenTextures(1, &foamSourceAreaTex_);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, foamSourceAreaTex_);
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RGBA16F, size, size, kCascadeCount);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+
+    // --- foam ping-pong: RGBA32F retains small deposits during substeps ---
+    // Nested non-periodic grids. R=active density, G=surface area, B=residual age moment,
+    // A=residual. Render samples mips; foam integration reads level 0 only.
     auto createFoamTex = [&](unsigned int& tex) {
         glGenTextures(1, &tex);
         glBindTexture(GL_TEXTURE_2D_ARRAY, tex);
-        glTexStorage3D(GL_TEXTURE_2D_ARRAY, mipLevels, GL_RGBA16F, size, size, kCascadeCount);
+        glTexStorage3D(GL_TEXTURE_2D_ARRAY, mipLevels, GL_RGBA32F, size, size, kCascadeCount);
         glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
         glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
-        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
     };
     createFoamTex(foamTex_[0]);
     createFoamTex(foamTex_[1]);
     foamIndex_ = 0;
 
-    // --- debugData: 1024x1024x4 RGBA16F (plan 3.5) -------------------------
-    glGenTextures(1, &debugDataTex_);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, debugDataTex_);
-    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RGBA16F, size, size, kCascadeCount);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    constexpr float gridLengths[4] = {4096.0f, 1024.0f, 256.0f, 64.0f};
+    for (int c = 0; c < 4; ++c) {
+        foamGrids_[c] = glm::vec3(-0.5f * gridLengths[c], -0.5f * gridLengths[c], gridLengths[c]);
+        previousFoamGrids_[c] = foamGrids_[c];
+    }
+
+    // --- combined-foam derivative bands: 1024x1024x4 RGBA16F (plan 3.5) -------------------------
+    glGenTextures(1, &foamDerivativesTex_);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, foamDerivativesTex_);
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, mipLevels, GL_RGBA16F, size, size, kCascadeCount);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
@@ -884,12 +883,12 @@ void OceanFftPlanSimulation::createTextures() {
         zeroFill(fourierDataTex_, kPackedSlices);
         zeroFill(animatedSpectrumTex_, kCascadeCount);
         zeroFill(displacementFoamTex_, kCascadeCount);
-        zeroFill(debugDataTex_, kCascadeCount);
+        zeroFill(foamDerivativesTex_, kCascadeCount);
 
         glBindTexture(GL_TEXTURE_2D_ARRAY, slopeDataTex_);
         glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, size, size, kCascadeCount,
                         GL_RG, GL_FLOAT, zerosRg.data());
-        // Mandatory zero-fill: glTexStorage3D leaves RGBA16F content
+        // Mandatory zero-fill: glTexStorage3D leaves texture content
         // undefined; NaN foam on frame 1 would poison the advection
         // feedback loop. RGBA upload (zeros buffer) — the foam texture
         // carries foam + displacement in texels.
@@ -940,8 +939,8 @@ void OceanFftPlanSimulation::destroyTextures() {
     }
     const unsigned int textures[] = {
         initialSpectrumTex_, fourierDataTex_, animatedSpectrumTex_,
-        displacementFoamTex_, slopeDataTex_, debugDataTex_, fftWorkA_, fftWorkB_,
-        foamTex_[0], foamTex_[1]};
+        displacementFoamTex_, slopeDataTex_, foamDerivativesTex_, fftWorkA_, fftWorkB_,
+        foamTex_[0], foamTex_[1], foamSourceAreaTex_};
     for (const unsigned int tex : textures) {
         if (tex != 0) {
             glDeleteTextures(1, &tex);
@@ -952,9 +951,10 @@ void OceanFftPlanSimulation::destroyTextures() {
     animatedSpectrumTex_ = 0;
     displacementFoamTex_ = 0;
     slopeDataTex_        = 0;
-    debugDataTex_        = 0;
+    foamDerivativesTex_        = 0;
     fftWorkA_            = 0;
     fftWorkB_            = 0;
+    foamSourceAreaTex_   = 0;
     foamTex_[0]          = 0;
     foamTex_[1]          = 0;
     foamIndex_           = 0;
@@ -1072,9 +1072,10 @@ bool OceanFftPlanSimulation::checkResources() const {
     checkTexture("animatedSpectrum", animatedSpectrumTex_, kFftSize, kFftSize, kCascadeCount, GL_RGBA32F);
     checkTexture("displacementFoam", displacementFoamTex_, kFftSize, kFftSize, kCascadeCount, GL_RGBA16F);
     checkTexture("slopeData",       slopeDataTex_,       kFftSize, kFftSize, kCascadeCount, GL_RG16F);
-    checkTexture("foamA",           foamTex_[0],         kFftSize, kFftSize, kCascadeCount, GL_RGBA16F);
-    checkTexture("foamB",           foamTex_[1],         kFftSize, kFftSize, kCascadeCount, GL_RGBA16F);
-    checkTexture("debugData",       debugDataTex_,       kFftSize, kFftSize, kCascadeCount, GL_RGBA16F);
+    checkTexture("foamA",           foamTex_[0],         kFftSize, kFftSize, kCascadeCount, GL_RGBA32F);
+    checkTexture("foamB",           foamTex_[1],         kFftSize, kFftSize, kCascadeCount, GL_RGBA32F);
+    checkTexture("foamSourceArea", foamSourceAreaTex_, kFftSize, kFftSize, kCascadeCount, GL_RGBA16F);
+    checkTexture("foamDerivatives", foamDerivativesTex_,       kFftSize, kFftSize, kCascadeCount, GL_RGBA16F);
 
     const GLenum err = glGetError();
     if (err != GL_NO_ERROR) {
@@ -1221,6 +1222,52 @@ void OceanFftPlanSimulation::buildAssembleProgram() {
         engine::core::Logger::error(std::string("OceanFftPlanSimulation assemble program link error: ") + log);
         glDeleteProgram(assembleProgram_);
         assembleProgram_ = 0;
+    }
+    glDeleteShader(cs);
+}
+
+void OceanFftPlanSimulation::buildFoamProgram() {
+    // Material foam birth, aging and conservative spatial spread.
+    const auto path = engine::core::Paths::shader("scene/ocean_fft_plan_foam.comp");
+    const unsigned int cs = compileCompute(path);
+    if (cs == 0) {
+        return;
+    }
+    foamProgram_ = glCreateProgram();
+    glAttachShader(foamProgram_, cs);
+    glLinkProgram(foamProgram_);
+
+    int ok = 0;
+    glGetProgramiv(foamProgram_, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        glGetProgramInfoLog(foamProgram_, sizeof(log), nullptr, log);
+        engine::core::Logger::error(std::string("OceanFftPlanSimulation foam program link error: ") + log);
+        glDeleteProgram(foamProgram_);
+        foamProgram_ = 0;
+    }
+    glDeleteShader(cs);
+}
+
+void OceanFftPlanSimulation::buildFoamSourceProgram() {
+    // Material foam birth, aging and conservative spatial spread.
+    const auto path = engine::core::Paths::shader("scene/ocean_fft_plan_foam_source.comp");
+    const unsigned int cs = compileCompute(path);
+    if (cs == 0) {
+        return;
+    }
+    foamSourceProgram_ = glCreateProgram();
+    glAttachShader(foamSourceProgram_, cs);
+    glLinkProgram(foamSourceProgram_);
+
+    int ok = 0;
+    glGetProgramiv(foamSourceProgram_, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        glGetProgramInfoLog(foamSourceProgram_, sizeof(log), nullptr, log);
+        engine::core::Logger::error(std::string("OceanFftPlanSimulation foam source program link error: ") + log);
+        glDeleteProgram(foamSourceProgram_);
+        foamSourceProgram_ = 0;
     }
     glDeleteShader(cs);
 }
@@ -1736,96 +1783,124 @@ void OceanFftPlanSimulation::dispatchPackDisplacements() {
 // slopeData (plan sections 23, 25-28) and evolve the dynamic foam (plan
 // 29). Called after runFFT2D(fourierData -> fftWorkB_). The foam channel is
 // a per-texel read-modify-write, so displacementFoam binds GL_READ_WRITE.
-void OceanFftPlanSimulation::dispatchAssembleMaps(float simTime, float deltaTime) {
-    if (assembleProgram_ == 0 || fftWorkB_ == 0
-        || displacementFoamTex_ == 0 || slopeDataTex_ == 0
-        || foamTex_[0] == 0 || foamTex_[1] == 0) {
-        return;
-    }
+void OceanFftPlanSimulation::dispatchAssembleMaps() {
     glUseProgram(assembleProgram_);
     glUniform1i(glGetUniformLocation(assembleProgram_, "uSpectrumSize"), kFftSize);
-
-    // Phase 10 foam parameters (plan section 29).
-    glUniform1f(glGetUniformLocation(assembleProgram_, "uDeltaTime"), deltaTime);
-    glUniform1f(glGetUniformLocation(assembleProgram_, "uJacobianThreshold"), foam_.jacobianThreshold);
-    glUniform1f(glGetUniformLocation(assembleProgram_, "uMinimumCompression"), foam_.minimumCompression);
-    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamAddRate"), foam_.foamAddRate);
-    // Two-channel active/residual lifecycle.
-    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamFreshDecayRate"), foam_.foamFreshDecayRate);
-    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamOldDecayRate"), foam_.foamOldDecayRate);
-    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamAgingTransferRate"), foam_.foamAgingTransferRate);
-    glUniform1f(glGetUniformLocation(assembleProgram_, "uWaveScale"), foam_.waveScale);
-    // Crest-curvature gate (signed negative height Laplacian, in 1/m).
-    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamCurvStart"), foam_.foamCurvStart);
-    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamCurvFull"),  foam_.foamCurvFull);
-    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamCrestGate"), foam_.foamCrestGate);
-
-    glBindImageTexture(0, fftWorkB_, 0, GL_TRUE, 0,
-                       GL_READ_ONLY, GL_RGBA32F);
-    glBindImageTexture(1, displacementFoamTex_, 0, GL_TRUE, 0,
-                       GL_WRITE_ONLY, GL_RGBA16F);
-    glBindImageTexture(2, slopeDataTex_, 0, GL_TRUE, 0,
-                       GL_WRITE_ONLY, GL_RG16F);
-    // foamIndex_ is the current state. Assemble reads it and writes the other
-    // texture; update() flips only after the image stores complete.
-    glBindImageTexture(3, foamTex_[foamIndex_], 0, GL_TRUE, 0,
-                       GL_READ_ONLY, GL_RGBA16F);
-    glBindImageTexture(4, foamTex_[1 - foamIndex_], 0, GL_TRUE, 0,
-                       GL_WRITE_ONLY, GL_RGBA16F);
-    // Whitewater Break Event Field (ticket 1): the foam birth signal. When no
-    // source is set (0), the shader's drive falls back to the legacy
-    // jittered-compression signal.
-    glUniform1f(glGetUniformLocation(assembleProgram_, "uBreakEnergyGain"),
-                breakEnergyGain_);
-    glUniform1i(glGetUniformLocation(assembleProgram_, "uUseBreakField"),
-                breakEnergyTex_ != 0 ? 1 : 0);
-    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamEnergyStart"),
-                foam_.foamEnergyStart);
-    glUniform1f(glGetUniformLocation(assembleProgram_, "uFoamEnergyFull"),
-                foam_.foamEnergyFull);
-    glBindImageTexture(5, breakEnergyTex_, 0, GL_TRUE, 0,
-                       GL_READ_ONLY, GL_RGBA16F);
-    glBindImageTexture(6, breakFieldTex_, 0, GL_TRUE, 0,
-                       GL_READ_ONLY, GL_RGBA16F);
-
-    const int groups = kFftSize / 8;
+    glBindImageTexture(0, fftWorkB_, 0, GL_TRUE, 0, GL_READ_ONLY, GL_RGBA32F);
+    glBindImageTexture(1, displacementFoamTex_, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+    glBindImageTexture(2, slopeDataTex_, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RG16F);
+    glBindImageTexture(3, foamDerivativesTex_, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
     for (int c = 0; c < kCascadeCount; ++c) {
-        // Per-cascade choppy strength: global multiplier x cascade base.
-        // 有效 λ ≤4.0 防全局 slider 拉满折叠（C2 折叠阈值 ~4.35）；默认
-        // 路径（全局 1.0 × 级联 ≤3.0）零变化。
-        const float effLambdaX = (std::min)(global_.lambdaX * cascades_[c].lambdaX, 4.0f);
-        const float effLambdaZ = (std::min)(global_.lambdaZ * cascades_[c].lambdaZ, 4.0f);
+        const auto& cascade = cascades_[c];
         glUniform1i(glGetUniformLocation(assembleProgram_, "uCascade"), c);
-        glUniform1f(glGetUniformLocation(assembleProgram_, "uLambdaX"), effLambdaX);
-        glUniform1f(glGetUniformLocation(assembleProgram_, "uLambdaZ"), effLambdaZ);
-        glUniform1f(glGetUniformLocation(assembleProgram_, "uCascadeSigma"),
-                    cascadeSigma_[c]);
-        // Curvature uses physical texel size, so length remains per-cascade.
-        glUniform1f(glGetUniformLocation(assembleProgram_, "uPhysicalLength"),
-                    cascades_[c].physicalLength);
-        // Phase 2 P1: animated hash jitter, scrolled along this cascade's
-        // primary wind direction (all primaries are 0.0 rad today = +X;
-        // follows automatically if a wind-direction control is ever added).
-        // Integer texel offsets step only when floor(simTime*speed)
-        // increments, so the threshold field is frame-stable between steps.
-        const float windAngle = spectra_[c * 2 + 0].windAngle;
-        const int jitterX = static_cast<int>(
-            std::floor(simTime * foam_.jitterScrollSpeed * std::cos(windAngle)));
-        const int jitterY = static_cast<int>(
-            std::floor(simTime * foam_.jitterScrollSpeed * std::sin(windAngle)));
-        glUniform2i(glGetUniformLocation(assembleProgram_, "uJitterScrollOffset"),
-                    jitterX, jitterY);
-        glDispatchCompute(groups, groups, 1);
+        glUniform1f(glGetUniformLocation(assembleProgram_, "uLambdaX"),
+                    (std::min)(global_.lambdaX * cascade.lambdaX, 4.0f));
+        glUniform1f(glGetUniformLocation(assembleProgram_, "uLambdaZ"),
+                    (std::min)(global_.lambdaZ * cascade.lambdaZ, 4.0f));
+        glUniform1f(glGetUniformLocation(assembleProgram_, "uPhysicalLength"), cascade.physicalLength);
+        glDispatchCompute(kFftSize / 8, kFftSize / 8, 1);
     }
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
     glUseProgram(0);
 }
 
-// Phase 7 acceptance diagnostics (plan section 45): each packed field must
-// be individually inspectable; the fields must be non-zero and free of
-// NaN/Inf. displacementFoam.a mirrors the TOTAL foam coverage (fresh + aged,
-// Phase 3 P5) — its NaN scan covers both channels. Also refreshes fieldMax_
-// — the per-field peaks (cascade 0) used by the centered-gray debug views.
+void OceanFftPlanSimulation::updateFoam(float deltaTime, const glm::vec3& camera, const bool enabled[4],
+                                       float fadeScale, float altitudeBlend) {
+    if (!initialized_ || foamSourceProgram_ == 0 || foamProgram_ == 0) return;
+    float lengths[4], wavelengths[4], weights[4], choppiness[8];
+    float fadeStart[4], fadeEnd[4];
+    int active[4];
+    for (int c = 0; c < 4; ++c) {
+        const auto& band = cascades_[c];
+        lengths[c] = band.physicalLength;
+        wavelengths[c] = std::sqrt(band.minWavelength * band.maxWavelength);
+        weights[c] = band.displacementWeight;
+        fadeStart[c] = fadeScale * band.displacementFadeStart;
+        fadeEnd[c] = fadeScale * band.displacementFadeEnd;
+        choppiness[2 * c] = (std::min)(global_.lambdaX * band.lambdaX, 4.0f);
+        choppiness[2 * c + 1] = (std::min)(global_.lambdaZ * band.lambdaZ, 4.0f);
+        active[c] = enabled[c] ? 1 : 0;
+        previousFoamGrids_[c] = foamGrids_[c];
+        const float length = foamGrids_[c].z;
+        const float snap = 16.0f * length / kFftSize;
+        foamGrids_[c].x = std::floor(camera.x / snap) * snap - length * 0.5f;
+        foamGrids_[c].y = std::floor(camera.z / snap) * snap - length * 0.5f;
+    }
+    glUseProgram(foamSourceProgram_);
+    auto scalar = [&](const char* name, float value) {
+        glUniform1f(glGetUniformLocation(foamSourceProgram_, name), value);
+    };
+    glUniform1i(glGetUniformLocation(foamSourceProgram_, "uSpectrumSize"), kFftSize);
+    glUniform1fv(glGetUniformLocation(foamSourceProgram_, "uCascadeLength"), 4, lengths);
+    glUniform1fv(glGetUniformLocation(foamSourceProgram_, "uWavelength"), 4, wavelengths);
+    glUniform1fv(glGetUniformLocation(foamSourceProgram_, "uWeight"), 4, weights);
+    glUniform1fv(glGetUniformLocation(foamSourceProgram_, "uFadeStart"), 4, fadeStart);
+    glUniform1fv(glGetUniformLocation(foamSourceProgram_, "uFadeEnd"), 4, fadeEnd);
+    glUniform3fv(glGetUniformLocation(foamSourceProgram_, "uCamera"), 1, &camera.x);
+    scalar("uAltitudeBlend", altitudeBlend);
+    glUniform2fv(glGetUniformLocation(foamSourceProgram_, "uChoppiness"), 4, choppiness);
+    glUniform1iv(glGetUniformLocation(foamSourceProgram_, "uEnabled"), 4, active);
+    scalar("uWaveScale", foam_.waveScale);
+    scalar("uJacobianThreshold", foam_.jacobianThreshold);
+    scalar("uMinimumCompression", foam_.minimumCompression);
+    scalar("uFoamAddRate", foam_.generateFoam ? foam_.foamAddRate : 0.0f);
+    scalar("uFoamCurvStart", foam_.foamCurvStart);
+    scalar("uFoamCurvFull", foam_.foamCurvFull);
+    glBindTextureUnit(0, displacementFoamTex_);
+    glBindTextureUnit(1, foamDerivativesTex_);
+    glUniform1i(glGetUniformLocation(foamSourceProgram_, "uDisplacement"), 0);
+    glUniform1i(glGetUniformLocation(foamSourceProgram_, "uDerivatives"), 1);
+    glBindImageTexture(0, foamSourceAreaTex_, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+    for (int c = 0; c < 4; ++c) {
+        glUniform1i(glGetUniformLocation(foamSourceProgram_, "uCascade"), c);
+        glUniform3fv(glGetUniformLocation(foamSourceProgram_, "uFoamGrid"), 1, &foamGrids_[c].x);
+        glDispatchCompute(kFftSize / 8, kFftSize / 8, 1);
+    }
+    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+    dispatchFoam(deltaTime * global_.timeScale);
+    glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+    glGenerateTextureMipmap(foamTex_[foamIndex_]);
+}
+
+void OceanFftPlanSimulation::dispatchFoam(float deltaTime) {
+    const float dt = (std::max)(deltaTime, 0.0f);
+    const float diffusion = (std::max)(foam_.diffusion, 0.0f);
+    const float minTexel = foamGrids_[3].z / kFftSize;
+    const int steps = (std::max)(1, static_cast<int>(std::ceil(
+        diffusion * dt / (0.24f * minTexel * minTexel))));
+    const float stepTime = dt / steps;
+    glUseProgram(foamProgram_);
+    glUniform1i(glGetUniformLocation(foamProgram_, "uSpectrumSize"), kFftSize);
+    glUniform1f(glGetUniformLocation(foamProgram_, "uDeltaTime"), stepTime);
+    glUniform1f(glGetUniformLocation(foamProgram_, "uFreshDecay"), foam_.foamFreshDecayRate);
+    glUniform1f(glGetUniformLocation(foamProgram_, "uOldDecay"), foam_.foamOldDecayRate);
+    glUniform1f(glGetUniformLocation(foamProgram_, "uTransferRate"), foam_.foamAgingTransferRate);
+    glBindImageTexture(0, foamSourceAreaTex_, 0, GL_TRUE, 0, GL_READ_ONLY, GL_RGBA16F);
+    for (int step = 0; step < steps; ++step) {
+        const auto* previous = step == 0 ? previousFoamGrids_ : foamGrids_;
+        glUniform3fv(glGetUniformLocation(foamProgram_, "uPreviousGrid"), 4, &previous[0].x);
+        glBindImageTexture(1, foamTex_[foamIndex_], 0, GL_TRUE, 0, GL_READ_ONLY, GL_RGBA32F);
+        glBindImageTexture(2, foamTex_[1 - foamIndex_], 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA32F);
+        for (int c = 0; c < 4; ++c) {
+            const float texel = foamGrids_[c].z / kFftSize;
+            glUniform1i(glGetUniformLocation(foamProgram_, "uCascade"), c);
+            glUniform3fv(glGetUniformLocation(foamProgram_, "uCurrentGrid"), 1, &foamGrids_[c].x);
+            glUniform2i(glGetUniformLocation(foamProgram_, "uHistoryShift"),
+                        static_cast<int>(std::lround((foamGrids_[c].x - previous[c].x) / texel)),
+                        static_cast<int>(std::lround((foamGrids_[c].y - previous[c].y) / texel)));
+            glUniform1f(glGetUniformLocation(foamProgram_, "uDiffusionWeight"),
+                        diffusion * stepTime / (texel * texel));
+            glDispatchCompute(kFftSize / 8, kFftSize / 8, 1);
+        }
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        foamIndex_ ^= 1;
+    }
+    glUseProgram(0);
+}
+
+// Phase 7 acceptance diagnostics: wave fields must remain finite. The spare
+// displacement alpha is zero; combined foam is checked independently in
+// runFoamAcceptance(). Also refresh field peaks for the debug views.
 // Reads are one-shot (startup), like the other acceptance tests.
 void OceanFftPlanSimulation::runPhase7Check() {
     if (displacementFoamTex_ == 0 || slopeDataTex_ == 0 || fftWorkB_ == 0) {
@@ -2154,7 +2229,7 @@ void OceanFftPlanSimulation::runFoamAcceptance() {
     size_t totalNanInf = 0;
     double totalActiveEnergy = 0.0;
     double totalResidualEnergy = 0.0;
-    double totalBreakerOverlap = 0.0;
+    double totalAgeMoment = 0.0;
 
     for (int c = 0; c < kCascadeCount; ++c) {
         glGetTextureSubImage(foamTex_[foamIndex_], 0, 0, 0, c,
@@ -2168,16 +2243,16 @@ void OceanFftPlanSimulation::runFoamAcceptance() {
         size_t nanInf = 0;
         double activeEnergy = 0.0;
         double residualEnergy = 0.0;
-        double breakerOverlap = 0.0;
+        double ageMoment = 0.0;
         float activeMax = 0.0f;
         float residualMax = 0.0f;
         for (size_t i = 0; i < count; i += 4) {
             const float activeValue = px[i + 0];
-            const float jacobian = px[i + 1];
-            const float breaker = px[i + 2];
+            const float surfaceArea = px[i + 1];
+            const float ageValue = px[i + 2];
             const float residualValue = px[i + 3];
-            if (!std::isfinite(activeValue) || !std::isfinite(jacobian)
-                || !std::isfinite(breaker) || !std::isfinite(residualValue)) {
+            if (!std::isfinite(activeValue) || !std::isfinite(surfaceArea)
+                || !std::isfinite(ageValue) || !std::isfinite(residualValue)) {
                 ++nanInf;
                 continue;
             }
@@ -2189,76 +2264,50 @@ void OceanFftPlanSimulation::runFoamAcceptance() {
             }
             activeEnergy += activeValue;
             residualEnergy += residualValue;
-            breakerOverlap += (std::min)(activeValue, breaker);
+            ageMoment += ageValue;
             activeMax = (std::max)(activeMax, activeValue);
             residualMax = (std::max)(residualMax, residualValue);
         }
+        std::vector<float> sourceArea(count / 2);
+        glGetTextureSubImage(foamSourceAreaTex_, 0, 0, 0, c, kFftSize, kFftSize, 1,
+                             GL_RG, GL_FLOAT, static_cast<GLsizei>(sourceArea.size() * sizeof(float)), sourceArea.data());
+        double sourceSum = 0.0;
+        size_t emitting = 0;
+        for (size_t i = 0; i < sourceArea.size(); i += 2) {
+            sourceSum += sourceArea[i];
+            if (sourceArea[i] > 0.01f) ++emitting;
+        }
+        engine::core::Logger::info("Foam birth grid " + std::to_string(c)
+            + ": fraction=" + std::to_string(double(emitting) / (count / 4))
+            + " meanSource=" + std::to_string(sourceSum / (count / 4))
+            + " sigma=" + std::to_string(cascadeSigma_[c]));
         totalActive += active;
         totalResidual += residual;
         totalNanInf += nanInf;
         totalActiveEnergy += activeEnergy;
         totalResidualEnergy += residualEnergy;
-        totalBreakerOverlap += breakerOverlap;
+        totalAgeMoment += ageMoment;
         engine::core::Logger::info(
             "OceanFftPlanSimulation foam cascade " + std::to_string(c)
             + ": active=" + std::to_string(active)
             + " residual=" + std::to_string(residual)
             + " activeMax=" + std::to_string(activeMax)
             + " residualMax=" + std::to_string(residualMax)
-            + " breakerOverlap="
-            + std::to_string(breakerOverlap / (std::max)(activeEnergy, 1e-12))
+            + " meanResidualAge="
+            + std::to_string(ageMoment / (std::max)(residualEnergy, 1e-12))
             + " nanInf=" + std::to_string(nanInf));
     }
 
     const bool activePresent = totalActive > 0 && totalActiveEnergy > 0.0;
     const bool residualPresent = totalResidual > 0 && totalResidualEnergy > 0.0;
 
-    // Ticket 1 migration check: report the break field source texture the
-    // foam is driven by (helps distinguish an empty source from a logic bug).
-    if (breakEnergyTex_ != 0) {
-        const size_t bfCount = static_cast<size_t>(kFftSize) * kFftSize * 4;
-        std::vector<float> bf(bfCount, 0.0f);
-        for (int c = 0; c < kCascadeCount; ++c) {
-            glGetTextureSubImage(breakEnergyTex_, 0, 0, 0, c,
-                                 kFftSize, kFftSize, 1,
-                                 GL_RGBA, GL_FLOAT,
-                                 static_cast<GLsizei>(bfCount * sizeof(float)),
-                                 bf.data());
-            size_t above = 0;
-            float maxE = 0.0f;
-            size_t q1 = 0, q2 = 0, q3 = 0, q4 = 0, q5 = 0;
-            for (size_t i = 0; i < bfCount; i += 4) {
-                if (std::isfinite(bf[i]) && bf[i] > 1e-4f) {
-                    ++above;
-                }
-                maxE = (std::max)(maxE, bf[i]);
-                if (bf[i] > 0.001f) { ++q1; }
-                if (bf[i] > 0.002f) { ++q2; }
-                if (bf[i] > 0.005f) { ++q3; }
-                if (bf[i] > 0.01f)  { ++q4; }
-                if (bf[i] > 0.02f)  { ++q5; }
-            }
-            engine::core::Logger::info(
-                "OceanFftPlanSimulation breakEnergySource cascade " + std::to_string(c)
-                + ": above1e-4=" + std::to_string(above)
-                + " max=" + std::to_string(maxE)
-                + " q(0.001/0.002/0.005/0.01/0.02)="
-                + std::to_string(q1) + "/" + std::to_string(q2) + "/"
-                + std::to_string(q3) + "/" + std::to_string(q4) + "/"
-                + std::to_string(q5));
-        }
-    } else {
-        engine::core::Logger::info(
-            "OceanFftPlanSimulation foam: no break field source set (legacy drive).");
-    }
-
     engine::core::Logger::info(
         std::string("OceanFftPlanSimulation foam GPU: active-present ")
         + (activePresent ? "PASS" : "FAIL")
         + "; residual-present " + (residualPresent ? "PASS" : "FAIL")
         + "; no-NaN-Inf " + (totalNanInf == 0 ? "PASS" : "FAIL")
-        + "; active-breaker-overlap="
-        + std::to_string(totalBreakerOverlap / (std::max)(totalActiveEnergy, 1e-12))
+        + "; mean-residual-age="
+        + std::to_string(totalAgeMoment / (std::max)(totalResidualEnergy, 1e-12))
         + " INFO");
     std::cout << std::flush;
 }
@@ -2612,7 +2661,8 @@ std::vector<std::string> OceanFftPlanSimulation::resourceReport() const {
     report.push_back("animatedSpectrum: 1024x1024x4 RGBA32F (Phase 6 H(k,t))");
     report.push_back("displacementFoam: 1024x1024x4 RGBA16F (+mips)");
     report.push_back("slopeData:      1024x1024x4 RG16F (+mips)");
-    report.push_back("foam:           1024x1024x4 RGBA16F x2 (ping-pong, +mips)");
+    report.push_back("foam:           1024x1024x4 RGBA32F x2 (ping-pong, +mips)");
+    report.push_back("foamSourceArea: 1024x1024x4 RG16F");
     report.push_back("debugData:      1024x1024x4 RGBA16F");
     report.push_back("spectrumVisual: 1024x1024 RGBA8");
     report.push_back("fieldVisual:    1024x1024 RGBA8 x8 (Dx Dy Dz Sx Sz Dxx Dzz Dxz)");

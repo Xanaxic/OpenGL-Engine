@@ -3,7 +3,8 @@
 in vec3 vWorldPosition;
 in vec3 vWorldNormal;
 
-out vec4 FragColor;
+layout(location = 0) out vec4 FragColor;
+layout(location = 1) out vec4 BrightColor;
 
 uniform vec3 uAlbedo;
 uniform vec3 uSunDirection;
@@ -21,4 +22,5 @@ void main() {
                      + specular * uSunColor
                      + uAlbedo * vec3(0.06, 0.08, 0.10);
     FragColor = vec4(color, 1.0);
+    BrightColor = vec4(0.0);
 }

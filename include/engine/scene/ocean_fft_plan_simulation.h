@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <glm/vec3.hpp>
 
 namespace engine::scene {
 
@@ -51,7 +52,7 @@ public:
         float maxWavelength      = 0.0f;   // lambda_max (m)
         float displacementWeight = 1.0f;
         float slopeWeight        = 1.0f;
-        float foamWeight         = 1.0f;
+        float foamWeight         = 1.0f;   // legacy buffer slot; combined foam has no per-band display weight
         float displacementFadeStart = 0.0f;
         float displacementFadeEnd   = 0.0f;
         float normalFadeStart       = 0.0f;
@@ -86,68 +87,37 @@ public:
     // Foam parameters (plan section 29 / 42).
     // ------------------------------------------------------------------
     struct FoamParams {
-        // Self-audit tuning: the growth term now scales with dt (frame-rate
-        // independent) and the compression is normalized to [0,1].
-        //   threshold 0.8 (RAISED 0.55 -> 0.8, Metis direction fix):
-        //     compression = (thr - J)/thr for J < thr, so a HIGHER
-        //     threshold lets WEAK compression birth foam too — counter-
-        //     intuitive but formula-correct. With 0.8: C3's deep folds
-        //     (J ~0.6-0.7) give strong foam, C2's mild compression
-        //     (J ~0.7-0.78) weak foam — multi-cascade foam instead of
-        //     C3-only crest-tip tiles.
-        //   decay 3.0/s: half-life 0.23 s, fast enough to follow the short-
-        //     wave rhythm ("burst -> fade" instead of static accumulation).
-        //   addRate 20.0: steady state F* = addRate*C/decay = 6.67*C —
-        //     linearly raises T* so the steeper C1/C2 lambdas (kLambdaBase)
-        //     actually produce visible foam; C3's saturation is compensated
-        //     by its foamWeight 0.6 (kFoamWeights).
-        // Foam-band width: C0/C1 never compress — their J swings ~0.03
-        // (lambda*sigma*k, k too small) stay below ANY threshold, so
-        // long-swell foam slabs disappear by construction regardless of
-        // the threshold value.
-        float jacobianThreshold  = 0.8f;
+        // compression = max((threshold - J) / threshold, 0). Raising the
+        // threshold admits weaker compression. Curvature and height still
+        // restrict birth to crests; long waves do not create broad foam slabs.
+        float jacobianThreshold  = 0.88f;
         // Squared-compression floor. 0.03 admits more of the breaker shoulder;
         // the signed curvature and positive-height gates still reject the
         // broad compressed face and all troughs.
         float minimumCompression = 0.03f;
         float foamAddRate        = 20.0f;
-        // Two-stage lifecycle: the active breaker is born immediately and
-        // decays quickly; residual foam persists on the material surface,
-        // stretches with its Jacobian area and decays over a few seconds.
-        float foamFreshDecayRate   = 4.0f;   // was foamDecayRate (3.0)
-        float foamOldDecayRate     = 0.37f;
-        float foamAgingTransferRate = 0.85f;
-        // Render-time Wave Scale mirrored by the scenario. Foam uses a
-        // square-root response so enlarged rolling crests widen the breaker
-        // band without tripling the effective choppy Jacobian at scale 3.
+        bool generateFoam        = true;
+        // Base rates for the 32 m reference band. The foam update scales
+        // lifetimes by sqrt(wavelength); short-wave residue fades sooner.
+        // Birth additionally depends on local crest relief and drive^2.
+        float foamFreshDecayRate   = 4.0f;
+        float foamOldDecayRate     = 0.4f;
+        float foamAgingTransferRate = 1.25f;
+        // Render-time displacement scale, shared with the birth/area maps.
         float waveScale             = 1.0f;
-        // Crest-curvature gate: signed negative height Laplacian in 1/m,
-        // reconstructed from centered derivatives of the stored Sx/Sz
-        // gradients. The physical texel-size divisor keeps the thresholds
-        // stable across cascades; clamping the sign rejects troughs.
-        float foamCurvStart        = 0.005f;
-        float foamCurvFull         = 0.075f;
-        // Crest height gate: foam only above ~gate*sigma. 0.18 widens the
-        // vertical band down the rolling crest shoulder: crestMask =
-        // smoothstep(0, gate*sigma, Dy), so a lower gate admits foam
-        // lower on the wave face — the horizontal width stays set by
-        // the curvature gate.
-        float foamCrestGate        = 0.18f;
+        // Sum signed band curvature after multiplying by wavelength/(2*pi).
+        // The dimensionless gate treats equal-steepness waves consistently.
+        float foamCurvStart        = 0.025f;
+        float foamCurvFull         = 0.35f;
+        float _reservedCrestGate   = 0.0f; // retain the unused parameter-buffer layout
         // Approximate linear whitecap reflectance; brightening is supplied
         // by scene illumination rather than an emissive-looking base color.
         float foamColorR         = 0.42f;
         float foamColorG         = 0.44f;
         float foamColorB         = 0.43f;
         float foamRoughnessAdd   = 0.4f;
-        // Threshold-jitter scroll speed (texels/s), used only to vary which
-        // sections of a physically valid crest become active breakers.
-        float jitterScrollSpeed  = 1.5f;
-        // Break Event Field migration: energy band gate on the foam's birth
-        // signal. Near-zero: the sustained energy is small everywhere
-        // (comp x crest x speed product), so an aggressive gate would kill
-        // the foam entirely. The gate only trims the extreme weak tail.
-        float foamEnergyStart = 0.0001f;
-        float foamEnergyFull  = 0.001f;
+        // Residual mass diffusion in the material grid, in square meters/s.
+        float diffusion          = 0.04f;
     };
 
     // ------------------------------------------------------------------
@@ -170,13 +140,9 @@ public:
         float bubbleB             = 1.0f;
     };
 
-    // Default physical coverage lengths (plan section 4).
-    // C3 64 (was 32): halves the C3 foam-tile repetition period (foam tiles
-    // are GL_REPEAT, so C3's foam pattern repeated every 32 m — "copy-paste
-    // foam" in top-down view; 64 m + the world-space intensity modulation
-    // in the frag shader break the perceived repetition). The C3 wavelength
-    // band [0.5, 16] m is defined by kMin/kMax, not by L; at L=64 the
-    // 0.5 m shortest wave still has 8 texels/wave.
+    // Periodic physical coverage of each FFT cascade. Stochastic foam detail
+    // removes the texture repeat, but does not make these wave fields aperiodic.
+    // At L=64 the shortest 0.5 m wave still has eight texels per wavelength.
     static constexpr float kDefaultLengths[kCascadeCount] = {2048.0f, 512.0f, 128.0f, 64.0f};
 
     // ------------------------------------------------------------------
@@ -185,6 +151,10 @@ public:
     void initialize();
     void shutdown();
     void update(float time, float deltaTime);
+    // Once per simulation frame after the viewing position is known.
+    void updateFoam(float deltaTime, const glm::vec3& camera, const bool enabled[4],
+                    float fadeScale, float altitudeBlend);
+    const glm::vec3* foamGrids() const { return foamGrids_; }
 
     // GL object handles (registered into render context debug views).
     unsigned int initialSpectrumTexture()  const { return initialSpectrumTex_; }
@@ -192,12 +162,9 @@ public:
     unsigned int animatedSpectrumTexture() const { return animatedSpectrumTex_; }
     unsigned int displacementFoamTexture() const { return displacementFoamTex_; }
     unsigned int slopeDataTexture()        const { return slopeDataTex_; }
-    // Current foam ping-pong buffer (flipped after each assemble pass).
+    // Current foam field after all integration substeps.
     unsigned int foamTexture() const { return foamTex_[foamIndex_]; }
-    // The other ping-pong buffer: the previous frame's material foam field
-    // (its G channel holds the previous Jacobian area).
-    unsigned int previousFoamTexture() const { return foamTex_[1 - foamIndex_]; }
-    unsigned int debugDataTexture()        const { return debugDataTex_; }
+    unsigned int foamSourceTexture() const { return foamSourceAreaTex_; }
     // One per-cascade visualization (RGBA8 2D) so each level can be inspected.
     unsigned int spectrumVisualTexture(int cascade) const {
         return cascade >= 0 && cascade < kCascadeCount ? spectrumVisualTex_[cascade] : 0;
@@ -245,23 +212,6 @@ public:
     bool resourceDirty() const { return resourceDirty_; }
     bool initialized() const { return initialized_; }
 
-    // Whitewater Break Event Field source (ticket 1): the attached foam's
-    // birth signal comes from the SAME break field that drives the GPU white
-    // water particles. energyTexture = breakEnergyTex_ (R = break energy,
-    // drives the active breaker); fieldTexture = current breakFieldTex_
-    // ping-pong (B = onset, drives the residual birth pulse). Pass 0 for
-    // both to fall back to the legacy local compression drive. The gain
-    // calibrates the energy scale onto the legacy breakerSignal scale.
-    void setBreakFieldSource(unsigned int energyTexture, unsigned int fieldTexture,
-                             float gain) {
-        breakEnergyTex_ = energyTexture;
-        breakFieldTex_ = fieldTexture;
-        breakEnergyGain_ = gain;
-    }
-    unsigned int breakEnergySourceTexture() const { return breakEnergyTex_; }
-    unsigned int breakFieldSourceTexture() const { return breakFieldTex_; }
-    float breakEnergyGain() const { return breakEnergyGain_; }
-
     // Sea State 0-10 (Beaufort-like storminess). Maps level -> shared
     // wind/fetch (U = 10+1.5*s m/s, F = (300+60*s) km) and re-derives the
     // energy scale from the JONSWAP zeroth moment so the significant wave
@@ -300,6 +250,8 @@ private:
     void buildUpdateProgram();
     void buildPackDisplaceProgram();
     void buildAssembleProgram();
+    void buildFoamProgram();
+    void buildFoamSourceProgram();
     void buildVisualProgram();
     void dispatchInitialSpectrum();
     void dispatchPackConjugates();
@@ -315,12 +267,9 @@ private:
     // Phase 7: pack the 8 displacement/slope/derivative spectra into
     // fourierData (plan sections 15-18).
     void dispatchPackDisplacements();
-    // Phase 7/10: decode the IFFT output into displacementFoam + slopeData
-    // (plan sections 23, 25-28) and evolve the dynamic foam (plan 29).
-    // deltaTime drives the frame-rate-independent foam decay; simTime
-    // (scaled absolute time) drives the animated threshold-jitter scroll
-    // (Phase 2 P1) — same time base as the wave phase evolution.
-    void dispatchAssembleMaps(float simTime, float deltaTime);
+    // Decode periodic waves, then evolve combined foam on nested material grids.
+    void dispatchAssembleMaps();
+    void dispatchFoam(float deltaTime);
 
     // Phase 4/5: run the 2D inverse FFT over `layers` layers of src into dst.
     // size must be a power of two (8..1024); log2 = log2(size). Both passes
@@ -353,12 +302,15 @@ private:
     unsigned int animatedSpectrumTex_ = 0;   // 1024x1024x4 RGBA32F (Phase 6: H(k,t))
     unsigned int displacementFoamTex_ = 0;   // 1024x1024x4 RGBA16F
     unsigned int slopeDataTex_        = 0;   // 1024x1024x4 RG16F
-    // Ping-pong material foam fields (1024x1024x4 RGBA16F, +mips).
-    // R=active breaker, G=Jacobian area, B=breaker signal, A=residual.
+    // Non-periodic nested grids, 4096/1024/256/64 m (1024x1024x4 RGBA32F, +mips).
+    // R=active density, G=surface area, B=residual age moment, A=residual density.
     // foamIndex_ always names the current readable/renderable field.
     unsigned int foamTex_[2] = {0, 0};
+    unsigned int foamSourceAreaTex_ = 0;
+    glm::vec3 foamGrids_[4]{};
+    glm::vec3 previousFoamGrids_[4]{};
     int foamIndex_ = 0;
-    unsigned int debugDataTex_        = 0;   // 1024x1024x4 RGBA16F
+    unsigned int foamDerivativesTex_  = 0;   // horizontal derivatives / height Laplacian, +mips
     unsigned int spectrumVisualTex_[kCascadeCount] = {0, 0, 0, 0}; // RGBA8 per cascade
     unsigned int animatedVisualTex_[kCascadeCount] = {0, 0, 0, 0}; // Phase 6: H(k,t) per cascade
     // Phase 7: 8 fields x 2 cascade sets {cascade 0, cascade 3}.
@@ -370,16 +322,13 @@ private:
     unsigned int foamSSBO_   = 0;            // foam params
     unsigned int renderSSBO_ = 0;            // render params
 
-    // Whitewater break field source (may be 0 -> legacy local drive).
-    unsigned int breakEnergyTex_ = 0;
-    unsigned int breakFieldTex_  = 0;
-    float breakEnergyGain_ = 1.0f;
-
     unsigned int visualProgram_ = 0;         // debug visualization compute
     unsigned int spectrumProgram_ = 0;       // Pass A: initial JONSWAP spectrum
     unsigned int packProgram_ = 0;           // Pass B: Hermitian conjugate pack
     unsigned int updateProgram_ = 0;         // Phase 6: time evolution (Pass 3)
     unsigned int packDisplaceProgram_ = 0;   // Phase 7: pack 8 spectra -> fourierData
+    unsigned int foamProgram_ = 0;
+    unsigned int foamSourceProgram_ = 0;
     unsigned int assembleProgram_ = 0;       // Phase 7: IFFT result -> displacementFoam/slopeData
     unsigned int fftProgram_ = 0;            // Phase 4/5: 1D inverse FFT
 

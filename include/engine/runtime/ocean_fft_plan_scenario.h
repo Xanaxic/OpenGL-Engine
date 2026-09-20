@@ -10,7 +10,6 @@
 #include "engine/scene/ocean_fft_plan_content.h"
 #include "engine/scene/ocean_fft_plan_simulation.h"
 #include "engine/scene/ocean_surface_query.h"
-#include "engine/scene/whitewater_simulation.h"
 #include "engine/runtime/scenario.h"
 
 namespace engine::asset {
@@ -53,7 +52,6 @@ private:
     engine::scene::OceanFftPlanContent   oceanContent_;
     engine::scene::OceanSurfaceQuery     surfaceQuery_;
     engine::scene::OceanBoat             boat_;
-    engine::scene::OceanWhitewaterSimulation whitewater_;
     engine::renderer::EnvironmentRenderer environmentRenderer_;
     engine::renderer::SunRenderer        sunRenderer_;
     engine::renderer::HdrSceneBuffer     hdrSceneBuffer_;
@@ -64,6 +62,7 @@ private:
     int   height_     = 720;
     float time_       = 0.0f;
     float lastDeltaTime_ = 0.0f;
+    float pendingFoamTime_ = 0.0f;
     bool  firstFrame_ = true;
     bool  boatControlEnabled_ = true;
     bool  previousResetKey_ = false;
@@ -83,16 +82,6 @@ private:
     float swellDirDeg_     = 40.0f;
     float swellGamma_      = 7.0f;
     float swellWavelength_ = 300.0f;
-    // Whitewater particle debug render flags (ticket F/G + ticket 2).
-    bool  showParticleLines_       = false;
-    bool  showParticleDebugColors_ = true;
-    float particleLineScale_       = 0.5f;
-    bool  showParticleCurlLines_   = false;   // curl-noise flow lines
-    int   particleColorMode_       = 0;       // 0=type 1=inversion residual 2=LOD class
-    bool  showParticleImpacts_     = false;   // impact event quads
-    // Cached camera position for the GPU particle passes (onUpdate runs
-    // before onRender, so the previous frame's position is used).
-    glm::vec3 cameraPos_{0.0f, 18.0f, 60.0f};
 };
 
 }  // namespace engine::runtime

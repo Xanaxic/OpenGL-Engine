@@ -34,31 +34,11 @@ class OceanFoamCurvatureTests(unittest.TestCase):
         fine = crest_curvature(0.125, -0.125, 0.0, 0.0, 0.125)
         self.assertTrue(math.isclose(coarse, fine, rel_tol=0.0, abs_tol=1e-12))
 
-    def test_shader_uses_signed_first_derivative_of_slope(self) -> None:
-        shader = ASSEMBLE_SHADER.read_text(encoding="utf-8")
-
-        self.assertNotIn("tXp.y - 2.0 * tC.y + tXm.y", shader)
-        self.assertNotIn("tZp.z - 2.0 * tC.z + tZm.z", shader)
-        self.assertIn(
-            "const float invTwoTexel = 0.5 / max(uPhysicalLength / float(uSpectrumSize), 1e-6);",
-            shader,
-        )
-        self.assertIn(
-            "const float dSxDx = (tXp.y - tXm.y) * invTwoTexel;",
-            shader,
-        )
-        self.assertIn(
-            "const float dSzDz = (tZp.z - tZm.z) * invTwoTexel;",
-            shader,
-        )
-        self.assertIn(
-            "const float crestCurvature = max(-(dSxDx + dSzDz), 0.0);",
-            shader,
-        )
-        self.assertIn(
-            "smoothstep(uFoamCurvStart, uFoamCurvFull, crestCurvature)",
-            shader,
-        )
+    def test_combined_source_uses_dimensionless_signed_curvature(self) -> None:
+        shader = (REPO_ROOT / "assets/shaders/scene/ocean_fft_plan_foam_source.comp").read_text()
+        self.assertIn("derivatives.w * uWavelength[c] / 6.283185307", shader)
+        self.assertIn("determinant(deformation)", shader)
+        self.assertNotIn("uCascadeSigma", shader)
 
 
 if __name__ == "__main__":

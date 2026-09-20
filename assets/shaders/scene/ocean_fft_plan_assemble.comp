@@ -1,329 +1,36 @@
 #version 430 core
 
-// ---------------------------------------------------------------------------
-// Phase 7 - AssembleMaps (plan sections 23, 25-28).
-//
-// Decodes the inverse-FFT output (8 packed spatial fields, fourierData
-// layout, plan section 18) into the final simulation textures:
-//
-//   displacementFoam[c]: R = Dx'   G = Dy    B = Dz'   A = foam (mirror copy)
-//   slopeData[c]:        R = Sx'   G = Sz'
-//   foam ping-pong[2]:   R = active breaker, G = Jacobian area,
-//                         B = breaker signal, A = residual foam
-//
-// Steps:
-//   1. decode: fft layer c*2 = (Dx, Dz, Dy, Dxz), layer c*2+1 = (Sx, Sz, Dxx, Dzz)
-//   2. center-spectrum rearrangement (-1)^(x+y) — exactly once (plan 23)
-//   3. choppy horizontal displacement  Dx' = lambdaX*Dx, Dz' = lambdaZ*Dz (plan 26)
-//   4. slope correction (plan 28, SIGNED chain rule):
-//        Sx' = Sx/(1 + lambdaX*Dxx), Sz' = Sz/(1 + lambdaZ*Dzz)
-//      At crests J = 1 + lambda*Dxx < 1, so the slope is AMPLIFIED (sharp
-//      crests). The old |1+lambda*Dxx| made crests the flattest points of
-//      the surface (plastic look). The 0.1 floor guards the fold region
-//      (lambda*Dxx < -1 would flip the denominator); full fold handling
-//      (J < 0) is deferred along with the fold foam.
-//
-// Foam uses two physically distinct stages in the material/rest grid:
-// active breaker foam is born from THIS frame's compression/crest signal
-// (zero-frame latency), while residual foam persists on the same water
-// parcel, decays, and changes density with the Jacobian area ratio. Choppy
-// displacement is a map from this rest grid to the rendered surface, not an
-// Eulerian velocity field; treating d(t)-d(t-1) as advection caused the old
-// lag, spatial blur and detached sticker-like patches.
-// ---------------------------------------------------------------------------
-
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
-
-layout(rgba32f, binding = 0) uniform readonly  image2DArray uFftResult;
-// Phase 1: displacementFoam is WRITE_ONLY — the foam now lives in the
-// dedicated ping-pong pair below; its alpha keeps a mirror copy of the
-// foam for the debug/inspection paths (phase7Check reads it).
+// Decode each FFT band. The later foam-source pass evaluates their combined
+// deformation on non-periodic material grids after mipmaps are available.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba32f, binding = 0) uniform readonly image2DArray uFftResult;
 layout(rgba16f, binding = 1) uniform writeonly image2DArray uDisplacementFoam;
-layout(rg16f,   binding = 2) uniform writeonly image2DArray uSlopeData;
-// Temporal foam ping-pong: uPrevFoam is the current material field and
-// uCurrFoam is the next frame's target. RGBA16F: R = active breaker,
-// G = previous Jacobian area, B = breaker signal (debug), A = residual.
-layout(rgba16f, binding = 3) uniform readonly  image2DArray uPrevFoam;
-layout(rgba16f, binding = 4) uniform writeonly image2DArray uCurrFoam;
-// Whitewater Break Event Field (ticket 1): the foam's birth signal. Bound to
-// the whitewater breakEnergy texture; the same field drives the GPU white
-// water particles, so foam and particles share one breaking-wave source.
-// The texture holds LAST frame's field (whitewater runs after the ocean
-// update); a one-frame delay is invisible in foam's multi-frame lifecycle.
-layout(rgba16f, binding = 5) uniform readonly image2DArray uBreakEnergy;
-// Break field (current ping-pong): B channel = onset (compression time
-// derivative, per second) — a pulsed signal that is 1 only during the start
-// of a breaking event. Drives the residual foam birth, reproducing the
-// legacy pulsed birth semantics under the new sustained energy field.
-layout(rgba16f, binding = 6) uniform readonly image2DArray uBreakField;
-uniform float uBreakEnergyGain;   // calibration: maps breakEnergy to the
-                                  // legacy breakerSignal scale
-uniform int   uUseBreakField;     // 1 = drive foam from the Break Event Field,
-                                  // 0 = legacy local jittered compression
-// Energy band gate (migration): the break field is smoother than the legacy
-// squared compression, so weak-energy texels would foam for too long. The
-// gate keeps only the strong part of the band — the same role the legacy
-// minimumCompression threshold played.
-uniform float uFoamEnergyStart;   // breakEnergy (pre-gain) where foam gate starts
-uniform float uFoamEnergyFull;    // breakEnergy (pre-gain) where foam gate saturates
-
-uniform int   uSpectrumSize;
-uniform int   uCascade;
+layout(rg16f, binding = 2) uniform writeonly image2DArray uSlopeData;
+layout(rgba16f, binding = 3) uniform writeonly image2DArray uFoamDerivatives;
+uniform int uSpectrumSize;
+uniform int uCascade;
 uniform float uLambdaX;
 uniform float uLambdaZ;
-uniform float uPhysicalLength;   // L_c (m): physical texel size for curvature
+uniform float uPhysicalLength;
 
-// Phase 10 foam parameters (plan section 29) + frame time for the
-// frame-rate-independent decay.
-uniform float uDeltaTime;
-uniform float uJacobianThreshold;
-uniform float uMinimumCompression;
-uniform float uFoamAddRate;
-// Phase 3 P5: two-channel aging — fresh foam bursts (fast decay), aged foam
-// lingers gray (slow decay); foamAgingTransferRate moves fresh -> aged.
-uniform float uFoamFreshDecayRate;
-uniform float uFoamOldDecayRate;
-uniform float uFoamAgingTransferRate;
-// Render-time displacement scale mirrored from the scenario. A square-root
-// response broadens foam on enlarged waves without over-folding the mask.
-uniform float uWaveScale;
-// Crest-curvature gate: negative height Laplacian, reconstructed by taking
-// the centered first derivative of the stored height gradients Sx/Sz and
-// dividing by physical texel size. It is smoothed from 0 to 1 over
-// [uFoamCurvStart, uFoamCurvFull]. Keeping the sign selects crests over
-// troughs and narrows foam birth to a breaking line.
-uniform float uFoamCurvStart;
-uniform float uFoamCurvFull;
-// Phase 10 crest gate: foam is only allowed in the upper part of the wave
-// (Dy > ~gate*sigma), so whitecaps sit on the crests, not all over the
-// compressed bands. sigma is the cascade RMS height (CPU, throttled).
-uniform float uCascadeSigma;
-uniform float uFoamCrestGate;   // ~0.5
-// Phase 2 P1: animated threshold jitter. CPU sends the per-cascade scroll
-// offset (integer texels, time*dir*speed), so the hash field crawls along
-// the wave travel direction instead of being a frozen grid. Steps by whole
-// texels only when floor(simTime*speed) increments (~every 0.7 s at 1.5
-// texels/s); between steps the threshold field is frame-stable.
-uniform ivec2 uJitterScrollOffset;
-
-// Simple integer hash (no texture; plan 48 boundary: this only MODULATES
-// the existing Jacobian foam threshold, it does not generate foam).
-float hash21(ivec2 p) {
-    uint n = uint(p.x) * 374761393u + uint(p.y) * 668265263u;
-    n = (n ^ (n >> 13)) * 1274126177u;
-    return float((n ^ (n >> 16)) & 0xFFFFu) / 65535.0;
-}
-
-// GPT review, cut 5: normalized compression + the corrected slope at an
-// arbitrary texel (recomputes J, the per-texel threshold, and the slope
-// correction there). Used by the 5-tap low-pass of the compression field
-// (adjacent small compression events merge into one foam area instead of
-// every FFT local crest becoming its own "comma" foam island) and by the
-// crest-curvature gate (cut: the compression zone spans the wave's front
-// half, so the band stays wide no matter the threshold; the slope second
-// difference peaks much sharper at the crest tip and narrows the foam to
-// a real breaking line). Returns (compression, correctedSx, correctedSz).
-// Wrapped with the power-of-two mask so taps at the tile edges sample the
-// other side of the REPEAT seam.
-vec3 foamTap(ivec2 p) {
-    const ivec2 mask = ivec2(uSpectrumSize - 1);
-    const ivec2 q = p & mask;
-    const vec4 fft0 = imageLoad(uFftResult, ivec3(q, uCascade * 2 + 0));
-    const vec4 fft1 = imageLoad(uFftResult, ivec3(q, uCascade * 2 + 1));
-    float Dxx = fft1.b, Dzz = fft1.a, Dxz = fft0.a;
-    float Sx = fft1.r, Sz = fft1.g;
-    const float sign = (((q.x + q.y) & 1) == 0) ? 1.0 : -1.0;
-    Dxx *= sign; Dzz *= sign; Dxz *= sign;
-    Sx *= sign; Sz *= sign;
-    const float foamScale = sqrt(clamp(uWaveScale, 0.5, 3.0));
-    const float foamLambdaX = uLambdaX * foamScale;
-    const float foamLambdaZ = uLambdaZ * foamScale;
-    const float J = (1.0 + foamLambdaX * Dxx) * (1.0 + foamLambdaZ * Dzz)
-                  - foamLambdaX * foamLambdaZ * Dxz * Dxz;
-    const float thr = min(uJacobianThreshold * (1.0 - 0.15 * hash21(q + uJitterScrollOffset)), 1.0);
-    const float compression = clamp((thr - J) / max(thr, 1e-4), 0.0, 1.0);
-    // Signed slope correction (same as the main store path).
-    const float sx = clamp(foamScale * Sx / max(1.0 + foamLambdaX * Dxx, 0.1),
-                           -4.0, 4.0);
-    const float sz = clamp(foamScale * Sz / max(1.0 + foamLambdaZ * Dzz, 0.1),
-                           -4.0, 4.0);
-    return vec3(compression, sx, sz);
+vec2 heightGradient(ivec2 p) {
+    ivec2 q = p & ivec2(uSpectrumSize - 1);
+    float checker = ((q.x + q.y) & 1) == 0 ? 1.0 : -1.0;
+    return imageLoad(uFftResult, ivec3(q, uCascade * 2 + 1)).rg * checker;
 }
 
 void main() {
-    const ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
-    if (texel.x >= uSpectrumSize || texel.y >= uSpectrumSize) {
-        return;
-    }
-
-    const vec4 fft0 = imageLoad(uFftResult, ivec3(texel, uCascade * 2 + 0));
-    const vec4 fft1 = imageLoad(uFftResult, ivec3(texel, uCascade * 2 + 1));
-
-    // Decode (plan section 25).
-    float Dx  = fft0.r, Dz = fft0.g, Dy = fft0.b, Dxz = fft0.a;
-    float Sx  = fft1.r, Sz = fft1.g, Dxx = fft1.b, Dzz = fft1.a;
-
-    // Center-spectrum rearrangement, exactly once (plan section 23).
-    const float sign = (((texel.x + texel.y) & 1) == 0) ? 1.0 : -1.0;
-    Dx *= sign; Dz *= sign; Dy *= sign; Dxz *= sign;
-    Sx *= sign; Sz *= sign; Dxx *= sign; Dzz *= sign;
-
-    // Choppy horizontal displacement (plan section 26).
-    const float dx = uLambdaX * Dx;
-    const float dz = uLambdaZ * Dz;
-
-    // Slope correction, SIGNED chain rule (plan section 28): crests
-    // (J = 1 + lambda*Dxx < 1) get their slope AMPLIFIED; the 0.1 floor
-    // guards fold regions (lambda*Dxx < -1) against a sign-flipping
-    // denominator. The 4.0 cap (~76 deg) keeps fold regions from producing
-    // near-horizontal normals and mirror sparkle.
-    const float jx = max(1.0 + uLambdaX * Dxx, 0.1);
-    const float jz = max(1.0 + uLambdaZ * Dzz, 0.1);
-    const float sx = clamp(Sx / jx, -4.0, 4.0);
-    const float sz = clamp(Sz / jz, -4.0, 4.0);
-
-    // Phase 10: dynamic foam (plan sections 27, 29). Full Jacobian of the
-    // horizontal map x' = x + lambda*D(x):
-    //   J = (1+lambdaX*Dxx)(1+lambdaZ*Dzz) - lambdaX*lambdaZ*Dxz^2
-    // J < 1 = local compression (crest folding); foam is generated only from
-    // compression and current crest evidence. The state remains at this rest
-    // texel (the material parcel) and its residual density is corrected by
-    // the previous/current Jacobian area ratio below.
-    const float foamScale = sqrt(clamp(uWaveScale, 0.5, 3.0));
-    const float foamLambdaX = uLambdaX * foamScale;
-    const float foamLambdaZ = uLambdaZ * foamScale;
-    const float currentJ = (1.0 + foamLambdaX * Dxx) * (1.0 + foamLambdaZ * Dzz)
-                         - (foamLambdaX * foamLambdaZ) * (Dxz * Dxz);
-    // GPT review, cut 5: compression low-passed BEFORE the thresholds —
-    // 5-tap plus (center 0.4, cross 0.15 each) over the raw compression
-    // field. Adjacent small compression events merge into one foam area
-    // instead of every FFT local crest becoming its own "comma" island.
-    // Then a quadratic response (was cubic, user-approved): squaring keeps
-    // medium compression (raw ~0.22+) producing foam too, so the band
-    // widens to a visible breaking line instead of only the deep core
-    // (cubic 0.5^3 = 0.125 was barely visible). Alone the square is still
-    // insufficient: comp^2 = 0.13^2 = 0.017 < minComp 0.05 → S = 0, so it
-    // only works together with the steeper lambdas (C1/C2 choppy lift).
-    // Crest-curvature gate (user-approved): the compression zone spans the
-    // wave's front half, which is why the band stayed wide no matter the
-    // threshold. The negative height Laplacian peaks sharply at the crest
-    // tip — gating the birth by it narrows the
-    // foam to a true breaking line. Sx/Sz are already first derivatives of
-    // height, so differentiate them once across the physical texel size.
-    // A second difference of Sx/Sz would be a third height derivative and
-    // would cancel at a symmetric crest — exactly where foam should be born.
-    // The per-texel threshold jitter semantics (calm-sea fix) live inside
-    // foamTap().
-    const vec3 tC  = foamTap(texel);
-    const vec3 tXp = foamTap(texel + ivec2( 1,  0));
-    const vec3 tXm = foamTap(texel + ivec2(-1,  0));
-    const vec3 tZp = foamTap(texel + ivec2( 0,  1));
-    const vec3 tZm = foamTap(texel + ivec2( 0, -1));
-    float compression = 0.4 * tC.x
-                      + 0.15 * (tXp.x + tXm.x + tZp.x + tZm.x);
-    compression = clamp(compression, 0.0, 1.0);
-    compression = compression * compression;
-    const float invTwoTexel = 0.5 / max(uPhysicalLength / float(uSpectrumSize), 1e-6);
-    const float dSxDx = (tXp.y - tXm.y) * invTwoTexel;
-    const float dSzDz = (tZp.z - tZm.z) * invTwoTexel;
-    // At a height maximum the Laplacian is negative. Keep the sign so troughs
-    // cannot satisfy the same gate merely because their curvature is large.
-    const float crestCurvature = max(-(dSxDx + dSzDz), 0.0);
-    const float curvMask =
-        smoothstep(uFoamCurvStart, uFoamCurvFull, crestCurvature);
-    // The previous state at the same rest/material texel follows the same
-    // water parcel after the vertex shader applies the choppy map.
-    const vec4 previousFoam = imageLoad(uPrevFoam, ivec3(texel, uCascade));
-    // Crest height gate: only the upper part of the wave foams, so
-    // whitecaps sit on the crests instead of covering the whole compressed
-    // band ("哪里都是泡沫"). smoothstep from 0 to gate*sigma. This is the
-    // ONLY crest gate — the render-side re-gate was removed (it defeated
-    // the temporal decay and made foam breathe with the long swell).
-    const float crestMask = smoothstep(0.0, uFoamCrestGate * max(uCascadeSigma, 1e-4), Dy);
-    // Calm-sea gate (calm-sea foam fix, part 2+3): gates foam by the
-    // cascade's actual RMS height so near-calm seas produce none. Why:
-    // J swings are ~lambda*sigma*k — C3's k~6 keeps its compression large
-    // even at small sigma (part 2), and C2's sigma only drops to ~0.14 m
-    // at the lowest sliders (sea state 0 + wave 0.5: Hs~1 m swell), where
-    // its crest compression (~5%) still exceeds the 0.045 soft threshold,
-    // leaving "wave-crest blobs" (part 3). Gate [0.13, 0.26]: sigma_c
-    // below 0.13 m (near-calm, incl. C2 at the lowest sliders) = NO foam,
-    // above 0.26 m full strength. Default sea state 2: C2 0.47 / C1 0.65
-    // = full, C3 0.196 = ~0.78 (slightly reduced, acceptable).
-    const float seaGate = smoothstep(0.13, 0.26, max(uCascadeSigma, 0.0));
-    // Stage A — active breaker foam. Birth is an instantaneous response to
-    // the current crest; add-rate now controls target amplitude instead of
-    // integrating a delayed mask. A short max-hold/decay prevents flicker
-    // without delaying the first visible frame.
-    //
-    // Whitewater migration: the drive signal is now the Break Event Field's
-    // breakEnergy (compression x crestness x surface speed, plus the temporal
-    // onset burst), NOT the local jittered compression. The gate structure
-    // (crest height, sea-state, crest curvature) is kept as an additional
-    // constraint so foam keeps its established spatial semantics; the gain
-    // uniform calibrates the energy scale back to the legacy signal scale.
-    const float breakEnergy =
-        imageLoad(uBreakEnergy, ivec3(texel, uCascade)).r * uBreakEnergyGain;
-    const float legacySignal = smoothstep(
-        uMinimumCompression,
-        max(uMinimumCompression * 1.5, 1e-3),
-        compression);
-    const float energyGate = smoothstep(uFoamEnergyStart, uFoamEnergyFull,
-                                        imageLoad(uBreakEnergy, ivec3(texel, uCascade)).r);
-    const float drive = mix(legacySignal,
-                            clamp(breakEnergy, 0.0, 1.0) * energyGate,
-                            float(uUseBreakField));
-    const float breakerSignal = drive * crestMask * seaGate * curvMask;
-    const float activeTarget = clamp(
-        breakerSignal * (uFoamAddRate / 20.0), 0.0, 1.0);
-    const float dt = max(uDeltaTime, 0.0);
-    const float F = clamp(max(activeTarget,
-                              previousFoam.r * exp(-uFoamFreshDecayRate * dt)),
-                          0.0, 1.0);
-
-    // Stage B — residual foam. Density is conserved approximately under the
-    // choppy surface map: when Jacobian area grows it thins, and when the
-    // surface compresses it thickens. The ratio is bounded to keep folds and
-    // half-float noise from exploding a single frame.
-    //
-    // activeTarget intentionally saturates at one, but residual whitewater
-    // must still distinguish an ordinary breaker from a large rolling crest.
-    // Use both the authored wave scale and compression beyond the active-band
-    // threshold as a bounded birth-energy signal. This affects only the aged
-    // channel: the current crest brightness and its zero-frame response stay
-    // unchanged. The 1.45 ceiling adds mass without returning to solid blobs.
-    const float waveSeverity = smoothstep(
-        1.0, 3.0, clamp(uWaveScale, 1.0, 3.0));
-    const float compressionSeverity = smoothstep(
-        max(uMinimumCompression * 1.5, 1e-3),
-        max(uMinimumCompression * 3.0, 2e-3),
-        compression);
-    const float residualBirthBoost = mix(
-        1.0, 1.45,
-        clamp(0.70 * waveSeverity + 0.30 * compressionSeverity, 0.0, 1.0));
-    const float previousJ = previousFoam.g > 0.0 ? previousFoam.g : max(currentJ, 0.1);
-    const float areaCorrection = clamp(previousJ / max(currentJ, 0.1), 0.5, 2.0);
-    // Migration: residual birth follows the (gated) activeTarget, exactly
-    // like the legacy formula — the energy band gate on the drive already
-    // limits which texels can feed the residual pool.
-    const float O = clamp(previousFoam.a * areaCorrection
-                            * exp(-uFoamOldDecayRate * dt)
-                          + activeTarget
-                            * residualBirthBoost
-                            * uFoamAgingTransferRate * dt,
-                          0.0, 1.0);
-
-    // Mirror copy = TOTAL coverage (fresh + aged) in displacementFoam.a
-    // (free — same store) so the phase7Check NaN scan and any debug path
-    // keep working.
-    imageStore(uDisplacementFoam, ivec3(texel, uCascade),
-               vec4(dx, Dy, dz, clamp(F + O, 0.0, 1.0)));
-    // AMD GLSL compiler (C1115) rejects a vec2 store on an rg16f
-    // image2DArray; it resolves the type to the 2x16 variant and only
-    // accepts the vec4 overload (extra channels are truncated by the format).
-    // R = active breaker, G = current Jacobian area, B = breaker signal,
-    // A = residual foam.
-    imageStore(uCurrFoam, ivec3(texel, uCascade),
-               vec4(F, max(currentJ, 0.1), activeTarget, O));
-    imageStore(uSlopeData, ivec3(texel, uCascade), vec4(sx, sz, 0.0, 0.0));
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(uSpectrumSize)))) return;
+    float checker = ((p.x + p.y) & 1) == 0 ? 1.0 : -1.0;
+    vec4 f0 = imageLoad(uFftResult, ivec3(p, uCascade * 2)) * checker;
+    vec4 f1 = imageLoad(uFftResult, ivec3(p, uCascade * 2 + 1)) * checker;
+    vec2 slope = clamp(f1.rg / max(vec2(1.0) + vec2(uLambdaX, uLambdaZ) * f1.ba, vec2(0.1)), -4.0, 4.0);
+    vec2 xp = heightGradient(p + ivec2(1, 0)), xm = heightGradient(p - ivec2(1, 0));
+    vec2 zp = heightGradient(p + ivec2(0, 1)), zm = heightGradient(p - ivec2(0, 1));
+    float laplacian = ((xp.x - xm.x) + (zp.y - zm.y)) * (0.5 * float(uSpectrumSize) / uPhysicalLength);
+    // Do not differentiate quantized swell heights at centimetre spacing.
+    imageStore(uFoamDerivatives, ivec3(p, uCascade), vec4(f1.ba, f0.a, laplacian));
+    imageStore(uDisplacementFoam, ivec3(p, uCascade), vec4(uLambdaX * f0.r, f0.b, uLambdaZ * f0.g, 0));
+    imageStore(uSlopeData, ivec3(p, uCascade), vec4(slope, 0, 0));
 }

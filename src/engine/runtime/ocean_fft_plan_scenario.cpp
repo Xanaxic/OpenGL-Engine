@@ -43,6 +43,7 @@ const char* OceanFftPlanScenario::getName() const {
 void OceanFftPlanScenario::onAttach() {
     time_       = 0.0f;
     lastDeltaTime_ = 0.0f;
+    pendingFoamTime_ = 0.0f;
     firstFrame_ = true;
     boatControlEnabled_ = true;
     previousResetKey_ = false;
@@ -52,8 +53,10 @@ void OceanFftPlanScenario::onAttach() {
     environmentState_.forceRecalculate();
     environmentState_.enableHdr    = true;
     environmentState_.enableBloom  = true;
+    environmentState_.bloomStrength = 0.06f;
     environmentState_.ambientStrength = 0.18f;
-    environmentState_.sunIntensity    = 1.4f;
+    // Irradiance relative to the LDR sky probe, evaluated in linear light.
+    environmentState_.sunIntensity    = 4.0f;
     // Diagnostic: force midday so the ocean shading is evaluated under
     // white sunlight and a bright sky (the default 0.08 is dawn — orange
     // sun, near-zero ambient, which makes the water look very dark).
@@ -67,35 +70,16 @@ void OceanFftPlanScenario::onAttach() {
     if (const char* ss = std::getenv("OPENGL_ENGINE_SEASTATE")) {
         oceanFft_.setSeaState(static_cast<float>(std::atof(ss)));
     }
-    whitewater_.initialize();
-    // Ticket 1: the attached foam is driven by the SAME Break Event Field as
-    // the white water particles. Gain 10 restores the legacy breaker
-    // intensity: breakEnergy saturates near ~0.1 in the breaker band while
-    // the legacy signal reached ~1.0, so the energy needs a 10x scale to
-    // produce equally bright foam. The texel coverage is set by
-    // jacobianRelease (0.8 = legacy threshold), not by the gain.
-    // Ticket 1: the attached foam is driven by the SAME Break Event Field as
-    // the white water particles. Gain 20 lifts the (intrinsically small)
-    // sustained energy to the legacy breaker intensity; the energy band gate
-    // is near-zero so the foam coverage matches the legacy compression area.
-    // Ticket 1: the attached foam is driven by the SAME Break Event Field as
-    // the white water particles. Calibration vs the legacy baseline at
-    // t=20 s (same sea state/seed): gain 20 restores the breaker intensity
-    // (the sustained energy is intrinsically ~30x smaller than the legacy
-    // squared compression); the near-zero energy band gate keeps the foam
-    // coverage within ~10% of the legacy area.
-    oceanFft_.setBreakFieldSource(whitewater_.breakEnergyTexture(),
-                                  whitewater_.breakFieldTexture(), 20.0f);
     surfaceQuery_.initialize();
     boat_.initialize(assetManager_);
     sceneNodes_ = oceanContent_.sceneNodes();
     sceneNodes_.push_back({20, "Playtest Boat", "5 m FFT-buoyancy test craft", false});
-    sceneNodes_.push_back({21, "Whitewater", "GPU particle + break-event counters", false});
     environmentRenderer_.initialize(width_, height_);
     sunRenderer_.initialize(width_, height_);
     hdrSceneBuffer_.initialize(width_, height_);
     bloomPass_.initialize(width_, height_);
     finalCompositePass_.initialize(width_, height_);
+    finalCompositePass_.setLinearSceneColor(true);
 }
 
 void OceanFftPlanScenario::onDetach() {
@@ -106,7 +90,6 @@ void OceanFftPlanScenario::onDetach() {
     environmentRenderer_.shutdown();
     surfaceQuery_.shutdown();
     boat_.shutdown();
-    whitewater_.shutdown();
     oceanFft_.shutdown();
     oceanContent_.shutdown();
     sceneNodes_.clear();
@@ -149,7 +132,7 @@ bool OceanFftPlanScenario::capturesSceneCamera() const {
 void OceanFftPlanScenario::onUpdate(const float deltaTime) {
     lastDeltaTime_ = deltaTime;
     // Frame-rate independence test hook: OPENGL_ENGINE_FIXED_DT overrides the
-    // ENTIRE simulation time step (ocean phase, foam, particles) so that
+    // ENTIRE simulation time step (ocean phase and foam) so that
     // e.g. dt=1/30 with 60 real FPS runs the same 5 s of simulation in half
     // the wall time — the wave phase at a given simulation time is then
     // identical across 30/60/120 FPS test runs.
@@ -164,20 +147,7 @@ void OceanFftPlanScenario::onUpdate(const float deltaTime) {
     environmentState_.update(deltaTime);
     oceanContent_.update(deltaTime);
     oceanFft_.update(time_, simDt);
-    whitewater_.updateVelocity(oceanFft_, time_ * oceanFft_.globalParams().timeScale);
-    whitewater_.updateBreakField(oceanFft_, simDt);
-    // Particle stage: spawn requests are staged (emit pass), committed and
-    // integrated with ocean collision (update pass), then the indirect draw
-    // args are refreshed. simTime is the scaled absolute simulation time
-    // (same base as updateVelocity). Wind comes from the primary cascade's
-    // spectrum inputs (speed m/s, direction radians).
-    whitewater_.updateParticles(
-        oceanFft_, simDt,
-        time_ * oceanFft_.globalParams().timeScale,
-        oceanFft_.spectrumWindSpeed(0),
-        oceanFft_.spectrumParams(0).windAngle,
-        cameraPos_);
-
+    pendingFoamTime_ += simDt;
     std::array<float, 4> lengths{};
     std::array<float, 4> displacementWeights{};
     std::array<float, 4> slopeWeights{};
@@ -279,6 +249,12 @@ void OceanFftPlanScenario::onRender(engine::renderer::RenderContext& context) {
         firstFrame_ = false;
     }
 
+    if (pendingFoamTime_ > 0.0f) {
+        oceanFft_.updateFoam(pendingFoamTime_, camera->Position, oceanContent_.cascadeEnabled,
+                            fadeScale_, oceanContent_.lodAltitudeBlend);
+        pendingFoamTime_ = 0.0f;
+    }
+    oceanContent_.setFoamGrids(oceanFft_.foamGrids());
     context.setEnvironmentState(&environmentState_);
     context.setSceneContent(&oceanContent_);
 
@@ -316,20 +292,6 @@ void OceanFftPlanScenario::onRender(engine::renderer::RenderContext& context) {
     context.addDebugView({"Ocean FFT: Animated Cascade 1", oceanFft_.animatedSpectrumVisualTexture(1)});
     context.addDebugView({"Ocean FFT: Animated Cascade 2", oceanFft_.animatedSpectrumVisualTexture(2)});
     context.addDebugView({"Ocean FFT: Animated Cascade 3", oceanFft_.animatedSpectrumVisualTexture(3)});
-    // Whitewater stage A: frequency-domain surface velocity. Hue = horizontal
-    // flow direction, alpha = horizontal speed.
-    context.addDebugView({"Whitewater: Velocity C0", whitewater_.velocityVisualTexture(0)});
-    context.addDebugView({"Whitewater: Velocity C1", whitewater_.velocityVisualTexture(1)});
-    context.addDebugView({"Whitewater: Velocity C2", whitewater_.velocityVisualTexture(2)});
-    context.addDebugView({"Whitewater: Velocity C3", whitewater_.velocityVisualTexture(3)});
-    // Whitewater stage B: Break Event Field views.
-    // 0=compression 1=crestness 2=onset 3=sustained 4=breakEnergy 5=event state.
-    context.addDebugView({"Whitewater: Compression", whitewater_.breakFieldVisualTexture(0)});
-    context.addDebugView({"Whitewater: Crestness",   whitewater_.breakFieldVisualTexture(1)});
-    context.addDebugView({"Whitewater: Onset",       whitewater_.breakFieldVisualTexture(2)});
-    context.addDebugView({"Whitewater: Sustained",   whitewater_.breakFieldVisualTexture(3)});
-    context.addDebugView({"Whitewater: Break Energy", whitewater_.breakFieldVisualTexture(4)});
-    context.addDebugView({"Whitewater: Event State", whitewater_.breakFieldVisualTexture(5)});
     // Phase 7: one centered-gray view per packed spatial field, for two
     // cascade sets — cascade 0 (long waves) and cascade 3 (short waves, the
     // dense detail that reads best). plan section 45 acceptance:
@@ -351,20 +313,20 @@ void OceanFftPlanScenario::onRender(engine::renderer::RenderContext& context) {
     context.addDebugView({"Ocean FFT: Dzz (c3)", oceanFft_.fieldVisualTexture(6, 1)});
     context.addDebugView({"Ocean FFT: Dxz (c3)", oceanFft_.fieldVisualTexture(7, 1)});
 
-    oceanContent_.setEnvironmentCubemap(environmentRenderer_.currentCubemapId());
+    oceanContent_.setEnvironmentCubemap(environmentRenderer_.currentCubemapId(),
+        environmentRenderer_.nextCubemapId(), environmentState_.skyboxBlendFactor);
 
     // Phase 8a/8c: feed the FFT simulation output into the surface shader.
     // Every frame (cheap) so a resource-dirty rebuild's new texture IDs are
     // picked up automatically.
     {
-        float lengths[4], dispWeights[4], slopeWeights[4], foamWeights[4];
+        float lengths[4], dispWeights[4], slopeWeights[4];
         float dispFadeStart[4], dispFadeEnd[4], normFadeStart[4], normFadeEnd[4];
         for (int i = 0; i < 4; ++i) {
             const auto& cp = oceanFft_.cascadeParams(i);
             lengths[i]      = cp.physicalLength;
             dispWeights[i]  = cp.displacementWeight;
             slopeWeights[i] = cp.slopeWeight;
-            foamWeights[i]  = cp.foamWeight;
             dispFadeStart[i]  = cp.displacementFadeStart;
             dispFadeEnd[i]    = cp.displacementFadeEnd;
             normFadeStart[i]  = cp.normalFadeStart;
@@ -373,8 +335,7 @@ void OceanFftPlanScenario::onRender(engine::renderer::RenderContext& context) {
         oceanContent_.setOceanSimulationData(oceanFft_.displacementFoamTexture(),
                                              oceanFft_.slopeDataTexture(),
                                              oceanFft_.foamTexture(),
-                                             lengths, dispWeights, slopeWeights,
-                                             foamWeights);
+                                             lengths, dispWeights, slopeWeights);
         // Phase 8b/8d: distance fades (plan 35), uniformly scaled by the
         // panel's fadeScale, + viewport height (mip, plan 30).
         for (int i = 0; i < 4; ++i) {
@@ -402,27 +363,6 @@ void OceanFftPlanScenario::onRender(engine::renderer::RenderContext& context) {
                  environmentState_.sunDirection,
                  environmentState_.sunColor * environmentState_.sunIntensity);
 
-    // Whitewater particles: instanced quad billboards into the HDR buffer,
-    // right after the ocean surface. Camera right/up come from the view
-    // matrix (view space basis).
-    {
-        const glm::mat3 viewBasis(view);
-        const glm::vec3 camRight = glm::normalize(viewBasis[0]);
-        const glm::vec3 camUp = glm::normalize(viewBasis[1]);
-        cameraPos_ = camera->Position;
-        engine::scene::OceanWhitewaterSimulation::RenderDebugParams renderParams;
-        renderParams.typeColor         = showParticleDebugColors_;
-        renderParams.velocityLines     = showParticleLines_;
-        renderParams.lineScale         = particleLineScale_;
-        renderParams.curlLines         = showParticleCurlLines_;
-        renderParams.colorMode         = particleColorMode_;
-        renderParams.showImpacts       = showParticleImpacts_;
-        renderParams.impactEnergyColor = true;
-        renderParams.time              = time_ * oceanFft_.globalParams().timeScale;
-        whitewater_.renderParticles(proj * view, camRight, camUp, camera->Position,
-                                    renderParams);
-    }
-
     engine::renderer::Framebuffer::bindDefault();
 
     context.registerTexture("scene.hdr",        hdrSceneBuffer_.sceneColorTexture());
@@ -448,30 +388,6 @@ const std::vector<SceneNodeInfo>& OceanFftPlanScenario::sceneNodes() const {
 }
 
 std::vector<InspectorEntry> OceanFftPlanScenario::inspectorData(const int nodeId) const {
-    if (nodeId == 21) {
-        // Whitewater particle + break-event counters (async display only).
-        std::array<unsigned int, 9> counts{};
-        const bool ready = whitewater_.readParticleCounters(counts);
-        if (!ready) {
-            return {{"Whitewater", "counters warming up"}};
-        }
-        const unsigned int alive = counts[0];
-        const unsigned int deadTop = counts[1];
-        return {
-            {"Type", "GPU whitewater particle system"},
-            {"Alive particles", std::to_string(alive)},
-            {"Pool free slots", std::to_string(deadTop)},
-            {"Pool invariant", alive + deadTop == 65536 ? "PASS" : "FAIL"},
-            {"Spawn requests", std::to_string(counts[6])},
-            {"Emitted spray", std::to_string(counts[2])},
-            {"Emitted spume", std::to_string(counts[3])},
-            {"Emitted mist", std::to_string(counts[4])},
-            {"Active break events", std::to_string(counts[5])},
-            {"Impact events", std::to_string(counts[7])},
-            {"Inversion max residual", std::to_string(counts[8])},
-            {"Simulation", "GPU-only (SSBO alive/dead list + indirect draw)"},
-        };
-    }
     if (nodeId == 20) {
         const auto& telemetry = boat_.telemetry();
         return {
@@ -566,7 +482,7 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
     builder.addToggle("cascade_0", "Cascade 0 (2048m)", oceanContent_.cascadeEnabled[0]);
     builder.addToggle("cascade_1", "Cascade 1 (512m)",  oceanContent_.cascadeEnabled[1]);
     builder.addToggle("cascade_2", "Cascade 2 (128m)",  oceanContent_.cascadeEnabled[2]);
-    builder.addToggle("cascade_3", "Cascade 3 (32m)",   oceanContent_.cascadeEnabled[3]);
+    builder.addToggle("cascade_3", "Cascade 3 (64m)",   oceanContent_.cascadeEnabled[3]);
     builder.addChoice("debug_waves", "Wave Source", oceanContent_.debugWaves,
                       {"FFT displacement", "Debug sine"});
 
@@ -588,31 +504,30 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
     builder.addSliderFloat("fade_scale", "Fade Distance Scale", fadeScale_, 0.25f, 4.0f);
 
     // --- Phase 12 water shading controls (plan section 42) ---
-    builder.addSliderFloat("roughness",        "Roughness",        oceanContent_.roughness,           0.01f, 1.0f);
+    builder.addSliderFloat("roughness",        "Reflection Roughness", oceanContent_.roughness,       0.01f, 1.0f);
+    builder.addSliderFloat("spec_glint", "Sun Glint Sharp", oceanContent_.sunGlintSharpness, 0.25f, 3.0f);
     builder.addSliderFloat("normal_strength",  "Normal Strength",  oceanContent_.normalStrength,      0.0f, 3.0f);
     builder.addSliderFloat("env_strength",     "Env Reflection",   oceanContent_.environmentStrength, 0.0f, 2.0f);
-    builder.addSliderFloat("spec_glint",       "Sun Glint Sharp",  oceanContent_.specNormalStrength, 0.0f, 6.0f);
     builder.addSliderFloat("fog_density",      "Fog Density",      oceanContent_.fogDensity, 0.0f, 0.01f);
-    builder.addSliderFloat("transmission",     "Crest Transmission", oceanContent_.transmissionStrength, 0.0f, 5.0f);
-    builder.addSliderFloat("wave_peak",        "Wave Peak Scatter", oceanContent_.wavePeakStrength,   0.0f, 4.0f);
+    builder.addSliderFloat("transmission",     "Sun Through Water", oceanContent_.transmissionStrength, 0.0f, 5.0f);
+    builder.addSliderFloat("water_depth", "Scattering Reach (m)", oceanContent_.waterDepth, 1.0f, 40.0f);
+    builder.addToggle("foam_emit", "Generate Foam", oceanFft_.foamParams().generateFoam);
     builder.addSliderFloat("foam_strength",    "Foam Strength",    oceanContent_.foamStrength,        0.0f, 2.0f);
     // Active/residual aging balance and micro-grain tuning.
     // Transfer controls visible residual density; old decay controls its
     // lifetime independently of the active breaker.
-    // Foam-band width (user-approved A): threshold = how deep the
-    // compression must be (0.85 = >15% compression, narrow crest core;
-    // 1.0 = any compression, wide band); crest gate = how high on the wave
-    // the foam must sit.
+    // Increasing the Jacobian threshold admits weaker local compression;
+    // the minimum-compression floor and crest gates still restrict birth.
     builder.addSliderFloat("foam_threshold",  "Foam Band Width",  oceanFft_.foamParams().jacobianThreshold, 0.5f, 1.0f);
-    builder.addSliderFloat("foam_crest_gate", "Foam Crest Gate",  oceanFft_.foamParams().foamCrestGate, 0.1f, 1.0f);
+    builder.addSliderFloat("foam_crest_focus", "Foam Crest Focus", oceanFft_.foamParams().foamCurvFull, 0.05f, 0.6f);
     builder.addSliderFloat("foam_fresh_decay",    "Foam Fresh Decay",   oceanFft_.foamParams().foamFreshDecayRate, 2.0f, 10.0f);
-    builder.addSliderFloat("foam_old_decay",      "Foam Old Decay",     oceanFft_.foamParams().foamOldDecayRate, 0.3f, 3.0f);
+    builder.addSliderFloat("foam_old_decay",      "Foam Old Decay",     oceanFft_.foamParams().foamOldDecayRate, 0.1f, 3.0f);
     builder.addSliderFloat("foam_aging_transfer", "Foam Aging Transfer", oceanFft_.foamParams().foamAgingTransferRate, 0.1f, 2.0f);
     builder.addSliderFloat("foam_old_tint",       "Foam Old Tint",     oceanContent_.foamOldColorScale, 0.2f, 1.0f);
     builder.addSliderFloat("foam_grain",          "Foam Grain",        oceanContent_.foamNormalStrength, 0.0f, 1.0f);
     builder.addChoice(
         "shading_debug_mode", "Shading Debug", oceanContent_.debugShadingMode,
-        {"Final", "Normal", "Fresnel", "Specular", "Scatter", "Env Reflection", "Foam", "LOD Level", "Foam Aged"});
+        {"Final", "Normal", "Fresnel", "Specular", "Scatter", "Env Reflection", "Foam", "LOD Level", "Foam Aged", "Active Density", "Residual Density", "Fresh Only", "Residual Only", "Untextured Fresh", "Foam Detail", "Residual Age", "Light Path", "Sun In Water", "Sky Visibility"});
 
     builder.addSliderFloat("lod_distance_factor", "LOD Distance Factor",
                            oceanContent_.lodDistanceFactor, 2.0f, 32.0f);
@@ -622,80 +537,6 @@ void OceanFftPlanScenario::buildControls(ScenarioControlsBuilder& builder) const
     builder.addSliderFloat("lod_altitude_blend", "Altitude Blend",
                            oceanContent_.lodAltitudeBlend, 0.0f, 1.0f);
 
-    // --- Whitewater: Break Event Field parameters ---
-    const auto& wwBreak = whitewater_.breakFieldParams();
-    builder.addSliderFloat("ww_jacobian_release", "Break Jacobian Release",
-                           wwBreak.jacobianRelease, 0.3f, 1.0f);
-    builder.addSliderFloat("ww_jacobian_hard", "Break Jacobian Hard",
-                           wwBreak.jacobianHard, 0.0f, 0.8f);
-    builder.addSliderFloat("ww_curv_min", "Crest Curvature Min",
-                           wwBreak.curvatureMin, 0.0f, 0.05f);
-    builder.addSliderFloat("ww_curv_max", "Crest Curvature Max",
-                           wwBreak.curvatureMax, 0.005f, 0.2f);
-    builder.addSliderFloat("ww_speed_min", "Break Speed Min",
-                           wwBreak.speedMin, 0.0f, 5.0f);
-    builder.addSliderFloat("ww_speed_max", "Break Speed Max",
-                           wwBreak.speedMax, 1.0f, 10.0f);
-    builder.addSliderFloat("ww_comp_power", "Compression Power",
-                           wwBreak.compressionPower, 0.5f, 4.0f);
-    builder.addSliderFloat("ww_crest_power", "Crestness Power",
-                           wwBreak.crestPower, 0.5f, 4.0f);
-    builder.addSliderFloat("ww_onset_gain", "Onset Gain",
-                           wwBreak.onsetGain, 0.0f, 2.0f);
-    builder.addSliderFloat("ww_enter", "Event Enter Threshold",
-                           wwBreak.enterThreshold, 0.0f, 0.5f);
-    builder.addSliderFloat("ww_exit", "Event Exit Threshold",
-                           wwBreak.exitThreshold, 0.0f, 0.5f);
-    builder.addSliderFloat("ww_filter", "Event Filter Alpha",
-                           wwBreak.filterAlpha, 0.0f, 1.0f);
-
-    // --- Whitewater: emission parameters ---
-    const auto& wwEmit = whitewater_.emitParams();
-    builder.addSliderFloat("ww_spawn_rate", "Spawn Rate", wwEmit.spawnRate, 0.0f, 10000.0f);
-    builder.addSliderFloat("ww_candidates", "Candidates/Cell", static_cast<float>(wwEmit.candidatesPerCell), 1.0f, 8.0f);
-    builder.addSliderFloat("ww_cone_angle", "Cone Angle (rad)", wwEmit.coneAngle, 0.0f, 1.5f);
-    builder.addSliderFloat("ww_n_imp_min", "Normal Impulse Min", wwEmit.normalImpulseMin, 0.0f, 5.0f);
-    builder.addSliderFloat("ww_n_imp_max", "Normal Impulse Max", wwEmit.normalImpulseMax, 0.0f, 10.0f);
-    builder.addSliderFloat("ww_t_imp_min", "Tangent Impulse Min", wwEmit.tangentImpulseMin, 0.0f, 5.0f);
-    builder.addSliderFloat("ww_t_imp_max", "Tangent Impulse Max", wwEmit.tangentImpulseMax, 0.0f, 10.0f);
-    builder.addSliderFloat("ww_turbulence", "Turbulence Impulse", wwEmit.turbulenceImpulse, 0.0f, 3.0f);
-
-    // --- Whitewater: debug render toggles ---
-    builder.addToggle("ww_show_lines", "Particle Velocity Lines", showParticleLines_);
-    builder.addToggle("ww_debug_colors", "Particle Type Colors", showParticleDebugColors_);
-    builder.addSliderFloat("ww_line_scale", "Velocity Line Scale", particleLineScale_, 0.05f, 2.0f);
-    builder.addToggle("ww_show_curl", "Particle Curl Lines", showParticleCurlLines_);
-    builder.addToggle("ww_show_impacts", "Particle Impact Quads", showParticleImpacts_);
-    builder.addChoice("ww_color_mode", "Particle Color Mode", particleColorMode_,
-                      {"Type colors", "Inversion residual", "LOD class"});
-
-    // --- Whitewater: ticket-2 physics / collision / LOD ---
-    const auto& wwPhys = whitewater_.physicsParams();
-    builder.addSliderFloat("ww_drag_lin_0", "Linear Drag Spray", wwPhys.linearDrag[0], 0.0f, 2.0f);
-    builder.addSliderFloat("ww_drag_lin_1", "Linear Drag Spume", wwPhys.linearDrag[1], 0.0f, 2.0f);
-    builder.addSliderFloat("ww_drag_lin_2", "Linear Drag Mist", wwPhys.linearDrag[2], 0.0f, 2.0f);
-    builder.addSliderFloat("ww_grav_0", "Gravity Scale Spray", wwPhys.gravityScale[0], 0.0f, 2.0f);
-    builder.addSliderFloat("ww_grav_1", "Gravity Scale Spume", wwPhys.gravityScale[1], 0.0f, 2.0f);
-    builder.addSliderFloat("ww_grav_2", "Gravity Scale Mist", wwPhys.gravityScale[2], 0.0f, 2.0f);
-    builder.addSliderFloat("ww_turb_0", "Turbulence Spray", wwPhys.turbulenceStrength[0], 0.0f, 2.0f);
-    builder.addSliderFloat("ww_turb_1", "Turbulence Spume", wwPhys.turbulenceStrength[1], 0.0f, 2.0f);
-    builder.addSliderFloat("ww_turb_2", "Turbulence Mist", wwPhys.turbulenceStrength[2], 0.0f, 2.0f);
-
-    const auto& wwColl = whitewater_.collisionParams();
-    builder.addSliderFloat("ww_coll_eps", "Collision Epsilon", wwColl.collisionEpsilon, 0.0f, 0.1f);
-
-    const auto& wwLod = whitewater_.lodParams();
-    builder.addSliderFloat("ww_lod_near", "LOD Near Dist", wwLod.nearDist, 5.0f, 100.0f);
-    builder.addSliderFloat("ww_lod_mid", "LOD Mid Dist", wwLod.midDist, 20.0f, 200.0f);
-    builder.addSliderFloat("ww_spawn_budget", "Spawn Budget", wwLod.spawnBudget, 100.0f, 6000.0f);
-
-    const auto& wwTog = whitewater_.debugToggles();
-    builder.addToggle("ww_toggle_gravity", "Enable Gravity", wwTog.enableGravity != 0);
-    builder.addToggle("ww_toggle_drag", "Enable Drag", wwTog.enableDrag != 0);
-    builder.addToggle("ww_toggle_wind", "Enable Wind", wwTog.enableWind != 0);
-    builder.addToggle("ww_toggle_turbulence", "Enable Turbulence", wwTog.enableTurbulence != 0);
-    builder.addToggle("ww_toggle_collision", "Enable Collision", wwTog.enableCollision != 0);
-    builder.addToggle("ww_toggle_substeps", "Enable Substeps", wwTog.enableSubsteps != 0);
 }
 
 void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& change) {
@@ -786,24 +627,26 @@ void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& chang
         environmentState_.sunIntensity = change.floatValue;
     } else if (change.id == "roughness") {
         oceanContent_.roughness = change.floatValue;
+    } else if (change.id == "spec_glint") {
+        oceanContent_.sunGlintSharpness = std::clamp(change.floatValue, 0.25f, 3.0f);
     } else if (change.id == "normal_strength") {
         oceanContent_.normalStrength = change.floatValue;
     } else if (change.id == "env_strength") {
         oceanContent_.environmentStrength = change.floatValue;
-    } else if (change.id == "spec_glint") {
-        oceanContent_.specNormalStrength = change.floatValue;
     } else if (change.id == "fog_density") {
         oceanContent_.fogDensity = change.floatValue;
     } else if (change.id == "transmission") {
         oceanContent_.transmissionStrength = change.floatValue;
-    } else if (change.id == "wave_peak") {
-        oceanContent_.wavePeakStrength = change.floatValue;
+    } else if (change.id == "water_depth") {
+        oceanContent_.waterDepth = std::clamp(change.floatValue, 1.0f, 40.0f);
+    } else if (change.id == "foam_emit") {
+        oceanFft_.foamParams().generateFoam = change.boolValue;
     } else if (change.id == "foam_strength") {
         oceanContent_.foamStrength = change.floatValue;
     } else if (change.id == "foam_threshold") {
         oceanFft_.foamParams().jacobianThreshold = change.floatValue;
-    } else if (change.id == "foam_crest_gate") {
-        oceanFft_.foamParams().foamCrestGate = change.floatValue;
+    } else if (change.id == "foam_crest_focus") {
+        oceanFft_.foamParams().foamCurvFull = change.floatValue;
     } else if (change.id == "foam_fresh_decay") {
         oceanFft_.foamParams().foamFreshDecayRate = change.floatValue;
     } else if (change.id == "foam_old_decay") {
@@ -824,96 +667,6 @@ void OceanFftPlanScenario::applyControlChange(const ScenarioControlChange& chang
         oceanContent_.lodGridCells = (change.intValue == 1) ? 32 : 16;
     } else if (change.id == "lod_altitude_blend") {
         oceanContent_.lodAltitudeBlend = change.floatValue;
-    } else if (change.id == "ww_jacobian_release") {
-        whitewater_.breakFieldParams().jacobianRelease = change.floatValue;
-    } else if (change.id == "ww_jacobian_hard") {
-        whitewater_.breakFieldParams().jacobianHard = change.floatValue;
-    } else if (change.id == "ww_curv_min") {
-        whitewater_.breakFieldParams().curvatureMin = change.floatValue;
-    } else if (change.id == "ww_curv_max") {
-        whitewater_.breakFieldParams().curvatureMax = change.floatValue;
-    } else if (change.id == "ww_speed_min") {
-        whitewater_.breakFieldParams().speedMin = change.floatValue;
-    } else if (change.id == "ww_speed_max") {
-        whitewater_.breakFieldParams().speedMax = change.floatValue;
-    } else if (change.id == "ww_comp_power") {
-        whitewater_.breakFieldParams().compressionPower = change.floatValue;
-    } else if (change.id == "ww_crest_power") {
-        whitewater_.breakFieldParams().crestPower = change.floatValue;
-    } else if (change.id == "ww_onset_gain") {
-        whitewater_.breakFieldParams().onsetGain = change.floatValue;
-    } else if (change.id == "ww_enter") {
-        whitewater_.breakFieldParams().enterThreshold = change.floatValue;
-    } else if (change.id == "ww_exit") {
-        whitewater_.breakFieldParams().exitThreshold = change.floatValue;
-    } else if (change.id == "ww_filter") {
-        whitewater_.breakFieldParams().filterAlpha = change.floatValue;
-    } else if (change.id == "ww_spawn_rate") {
-        whitewater_.emitParams().spawnRate = change.floatValue;
-    } else if (change.id == "ww_candidates") {
-        whitewater_.emitParams().candidatesPerCell = static_cast<int>(change.floatValue);
-    } else if (change.id == "ww_cone_angle") {
-        whitewater_.emitParams().coneAngle = change.floatValue;
-    } else if (change.id == "ww_n_imp_min") {
-        whitewater_.emitParams().normalImpulseMin = change.floatValue;
-    } else if (change.id == "ww_n_imp_max") {
-        whitewater_.emitParams().normalImpulseMax = change.floatValue;
-    } else if (change.id == "ww_t_imp_min") {
-        whitewater_.emitParams().tangentImpulseMin = change.floatValue;
-    } else if (change.id == "ww_t_imp_max") {
-        whitewater_.emitParams().tangentImpulseMax = change.floatValue;
-    } else if (change.id == "ww_turbulence") {
-        whitewater_.emitParams().turbulenceImpulse = change.floatValue;
-    } else if (change.id == "ww_show_lines") {
-        showParticleLines_ = change.boolValue;
-    } else if (change.id == "ww_debug_colors") {
-        showParticleDebugColors_ = change.boolValue;
-    } else if (change.id == "ww_line_scale") {
-        particleLineScale_ = change.floatValue;
-    } else if (change.id == "ww_show_curl") {
-        showParticleCurlLines_ = change.boolValue;
-    } else if (change.id == "ww_show_impacts") {
-        showParticleImpacts_ = change.boolValue;
-    } else if (change.id == "ww_color_mode") {
-        particleColorMode_ = change.intValue;
-    } else if (change.id == "ww_drag_lin_0") {
-        whitewater_.physicsParams().linearDrag[0] = change.floatValue;
-    } else if (change.id == "ww_drag_lin_1") {
-        whitewater_.physicsParams().linearDrag[1] = change.floatValue;
-    } else if (change.id == "ww_drag_lin_2") {
-        whitewater_.physicsParams().linearDrag[2] = change.floatValue;
-    } else if (change.id == "ww_grav_0") {
-        whitewater_.physicsParams().gravityScale[0] = change.floatValue;
-    } else if (change.id == "ww_grav_1") {
-        whitewater_.physicsParams().gravityScale[1] = change.floatValue;
-    } else if (change.id == "ww_grav_2") {
-        whitewater_.physicsParams().gravityScale[2] = change.floatValue;
-    } else if (change.id == "ww_turb_0") {
-        whitewater_.physicsParams().turbulenceStrength[0] = change.floatValue;
-    } else if (change.id == "ww_turb_1") {
-        whitewater_.physicsParams().turbulenceStrength[1] = change.floatValue;
-    } else if (change.id == "ww_turb_2") {
-        whitewater_.physicsParams().turbulenceStrength[2] = change.floatValue;
-    } else if (change.id == "ww_coll_eps") {
-        whitewater_.collisionParams().collisionEpsilon = change.floatValue;
-    } else if (change.id == "ww_lod_near") {
-        whitewater_.lodParams().nearDist = change.floatValue;
-    } else if (change.id == "ww_lod_mid") {
-        whitewater_.lodParams().midDist = change.floatValue;
-    } else if (change.id == "ww_spawn_budget") {
-        whitewater_.lodParams().spawnBudget = change.floatValue;
-    } else if (change.id == "ww_toggle_gravity") {
-        whitewater_.debugToggles().enableGravity = change.boolValue ? 1 : 0;
-    } else if (change.id == "ww_toggle_drag") {
-        whitewater_.debugToggles().enableDrag = change.boolValue ? 1 : 0;
-    } else if (change.id == "ww_toggle_wind") {
-        whitewater_.debugToggles().enableWind = change.boolValue ? 1 : 0;
-    } else if (change.id == "ww_toggle_turbulence") {
-        whitewater_.debugToggles().enableTurbulence = change.boolValue ? 1 : 0;
-    } else if (change.id == "ww_toggle_collision") {
-        whitewater_.debugToggles().enableCollision = change.boolValue ? 1 : 0;
-    } else if (change.id == "ww_toggle_substeps") {
-        whitewater_.debugToggles().enableSubsteps = change.boolValue ? 1 : 0;
     }
 }
 

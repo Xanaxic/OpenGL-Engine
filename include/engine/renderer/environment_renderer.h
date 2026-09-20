@@ -32,6 +32,7 @@ public:
     // GL id of the currently-active environment cubemap (used for water
     // reflections in the ocean shader).
     unsigned int currentCubemapId() const;
+    unsigned int nextCubemapId() const { return nextCubemapId_; }
 
 private:
     void ensureResourcesLoaded();
@@ -41,6 +42,7 @@ private:
     Shader* shader_ = nullptr;
     std::vector<engine::asset::CubemapTexture*> cubemaps_;
     unsigned int activeCubemapId_ = 0;
+    unsigned int nextCubemapId_ = 0;
     bool initialized_ = false;
 };
 

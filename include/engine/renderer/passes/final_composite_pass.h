@@ -18,6 +18,8 @@ public:
     void shutdown() override;
 
     unsigned int textureId() const;
+    // Opt in for scenes authored in linear light; existing scenes retain their output.
+    void setLinearSceneColor(bool enabled) { linearSceneColor_ = enabled; }
 
 private:
     void ensureFallbackTextures();
@@ -26,6 +28,7 @@ private:
     Shader* shader_ = nullptr;
     unsigned int blackTexture_ = 0;
     unsigned int transparentTexture_ = 0;
+    bool linearSceneColor_ = false;
     PassIODeclaration io_{
         {"environment.background", "environment.sun", "scene.hdr", "bloom.blur"},
         {"viewport.final"},

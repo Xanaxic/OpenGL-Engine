@@ -1,0 +1,84 @@
+#version 430 core
+
+// Foam mass lives on the undisplaced material grid. R = active density,
+// G = surface area, B = residual age moment (density * seconds), A = residual.
+// Diffusion spreads residual mass in this grid; the choppy map supplies
+// motion and stretching without treating wave phase speed as water flow.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(rgba16f, binding = 0) uniform readonly image2DArray uFoamSourceArea;
+layout(rgba32f, binding = 1) uniform readonly image2DArray uPrevFoam;
+layout(rgba32f, binding = 2) uniform writeonly image2DArray uCurrFoam;
+uniform int uSpectrumSize;
+uniform int uCascade;
+uniform vec3 uCurrentGrid;
+uniform vec3 uPreviousGrid[4];
+uniform ivec2 uHistoryShift;
+uniform float uDeltaTime;
+uniform float uDiffusionWeight;
+uniform float uFreshDecay;
+uniform float uOldDecay;
+uniform float uTransferRate;
+
+vec4 previousState(ivec2 p) {
+    // Integer recentering retains exact history texels. Never wrap a long
+    // swell's foam at the fine grid's boundary.
+    p = clamp(p, ivec2(0), ivec2(uSpectrumSize - 1));
+    ivec2 q = p + uHistoryShift;
+    if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, ivec2(uSpectrumSize))))
+        return imageLoad(uPrevFoam, ivec3(q, uCascade));
+    vec2 world = uCurrentGrid.xy + (vec2(p) + 0.5) * uCurrentGrid.z / float(uSpectrumSize);
+    for (int level = uCascade - 1; level >= 0; --level) {
+        vec2 uv = (world - uPreviousGrid[level].xy) / uPreviousGrid[level].z;
+        if (any(lessThan(uv, vec2(0))) || any(greaterThanEqual(uv, vec2(1)))) continue;
+        vec2 pixel = uv * float(uSpectrumSize) - 0.5;
+        ivec2 base = ivec2(floor(pixel));
+        vec2 f = fract(pixel);
+        ivec2 hi = ivec2(uSpectrumSize - 1);
+        return mix(mix(imageLoad(uPrevFoam, ivec3(clamp(base, ivec2(0), hi), level)),
+                       imageLoad(uPrevFoam, ivec3(clamp(base + ivec2(1, 0), ivec2(0), hi), level)), f.x),
+                   mix(imageLoad(uPrevFoam, ivec3(clamp(base + ivec2(0, 1), ivec2(0), hi), level)),
+                       imageLoad(uPrevFoam, ivec3(clamp(base + ivec2(1, 1), ivec2(0), hi), level)), f.x), f.y);
+    }
+    return vec4(0, 1, 0, 0);
+}
+
+vec2 residualMass(ivec2 p) {
+    vec4 state = previousState(p);
+    return state.ab * state.g;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(uSpectrumSize)))) return;
+    ivec3 q = ivec3(p, uCascade);
+    vec4 sourceArea = imageLoad(uFoamSourceArea, q);
+    vec4 state = previousState(p);
+    float area = max(sourceArea.g, 0.05);
+    float activeMass = state.r * state.g;
+    vec2 oldMass = state.ab * state.g;
+    // Clamped neighbours give zero diffusive boundary flux. The visible
+    // border blends into the enclosing, coarser grid.
+    oldMass += uDiffusionWeight * (residualMass(p + ivec2(1, 0))
+        + residualMass(p - ivec2(1, 0)) + residualMass(p + ivec2(0, 1))
+        + residualMass(p - ivec2(0, 1)) - 4.0 * oldMass);
+    float a0 = activeMass / area;
+    vec2 residualState = max(oldMass, vec2(0.0)) / area;
+    float r0 = residualState.x;
+    float lifetime = max(sourceArea.b, 0.1);
+    float k = max(uFreshDecay / lifetime, 1e-4), d = max(uOldDecay / lifetime, 1e-4);
+    float ea = exp(-k * uDeltaTime), er = exp(-d * uDeltaTime);
+    float equilibrium = sourceArea.r / k;
+    float a1 = a0 * ea + equilibrium * (1.0 - ea);
+    // Exact coupled birth/aging solution for a constant source this frame.
+    // The equal-rate limit avoids cancellation when the controls coincide.
+    float coupled = abs(k - d) < 1e-3 ? uDeltaTime * er : (er - ea) / (k - d);
+    float r1 = r0 * er + (uTransferRate / lifetime) * (equilibrium * (1.0 - er) / d
+        + (a0 - equilibrium) * coupled);
+    a1 = max(a1, 0.0);
+    r1 = max(r1, 0.0);
+    // Transport/diffuse the age moment with the same mass, then integrate
+    // M' = R - d*M. New deposits enter with age zero. The trapezoidal source
+    // integral is second order; source-free aging is exact.
+    float ageMoment = residualState.y * er + 0.5 * uDeltaTime * (r0 * er + r1);
+    imageStore(uCurrFoam, q, vec4(a1, area, ageMoment, r1));
+}

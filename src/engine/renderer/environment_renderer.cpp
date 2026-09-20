@@ -60,6 +60,7 @@ void EnvironmentRenderer::render(const Camera& camera, const engine::scene::Envi
     shader_->setFloat("uBlendFactor", environmentState.skyboxBlendFactor);
 
     activeCubemapId_ = cubemaps_[environmentState.currentSkyboxIndex]->id;
+    nextCubemapId_ = cubemaps_[environmentState.nextSkyboxIndex]->id;
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_CUBE_MAP, cubemaps_[environmentState.currentSkyboxIndex]->id);

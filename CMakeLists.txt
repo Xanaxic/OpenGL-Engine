@@ -97,3 +97,16 @@ add_custom_command(TARGET OpenGLEngine POST_BUILD
         $<TARGET_FILE_DIR:OpenGLEngine>/assets
     COMMENT "Copying runtime assets"
 )
+
+option(OCEAN_BUILD_CAPTURE "Build deterministic offscreen ocean visual checks" OFF)
+if(OCEAN_BUILD_CAPTURE)
+    set(OCEAN_CAPTURE_SOURCES ${APP_SOURCES})
+    list(REMOVE_ITEM OCEAN_CAPTURE_SOURCES src/main.cpp)
+    add_executable(OceanRenderCapture tests/ocean_render_capture.cpp ${OCEAN_CAPTURE_SOURCES})
+    target_include_directories(OceanRenderCapture PRIVATE $<TARGET_PROPERTY:OpenGLEngine,INCLUDE_DIRECTORIES>)
+    target_compile_definitions(OceanRenderCapture PRIVATE $<TARGET_PROPERTY:OpenGLEngine,COMPILE_DEFINITIONS>)
+    target_compile_options(OceanRenderCapture PRIVATE $<TARGET_PROPERTY:OpenGLEngine,COMPILE_OPTIONS>)
+    target_link_libraries(OceanRenderCapture PRIVATE ${LIBRARY_DIR}/glfw3.lib ${LIBRARY_DIR}/assimp-vc143-mt.lib opengl32.lib)
+    add_custom_command(TARGET OceanRenderCapture POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/assimp-vc143-mt.dll $<TARGET_FILE_DIR:OceanRenderCapture>/)
+endif()

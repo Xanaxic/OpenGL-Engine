@@ -56,7 +56,7 @@ public:
                       float time);
 
     // Binds the environment cubemap used for water reflections (Phase 12).
-    void setEnvironmentCubemap(unsigned int cubemapId);
+    void setEnvironmentCubemap(unsigned int cubemapId, unsigned int nextCubemapId, float blend);
 
     // Phase 8a/8c/10: injects the FFT simulation output (displacementFoam /
     // slopeData textures, per-cascade physical lengths, and the
@@ -70,8 +70,7 @@ public:
                                 unsigned int foamData,
                                 const float cascadeLengths[4],
                                 const float displacementWeights[4],
-                                const float slopeWeights[4],
-                                const float foamWeights[4]);
+                                const float slopeWeights[4]);
 
     // Phase 8b: per-cascade distance fade ranges (plan section 35).
     void setCascadeFades(const float dispFadeStart[4],
@@ -81,59 +80,45 @@ public:
 
     // Phase 8b: viewport height in pixels (screen-texel mip selection).
     void setViewportSize(int width, int height);
+    void setFoamGrids(const glm::vec3 grids[4]);
 
     // Direct draw call used by the scenario — bypasses ISceneContent routing.
     void renderOcean() const;
 
     // --- Phase 12 water shading knobs (plan section 42) ---
     float normalStrength      = 1.0f;
-    float roughness           = 0.2f;
+    float roughness           = 0.23f;
+    float sunGlintSharpness    = 1.0f;
     float environmentStrength = 1.0f;
-    // Sun glint (research P0): specular-only normal boost; ~1.2 keeps each
-    // glint a small dot (higher values spread the highlight wider).
-    // Distance fog density for atmospheric perspective (~0.0015).
-    float specNormalStrength = 1.2f;
     float fogDensity         = 0.0015f;
-    // Backlight transmission (research P1): Beer-Lambert absorption (red
-    // most) so backlit crests glow green-cyan; strength scales the effect
-    // (default 2.0: measured visibility at 1.0 was too subtle).
-    glm::vec3 absorption          = glm::vec3(0.35f, 0.12f, 0.06f);
-    float transmissionStrength    = 2.0f;
-    float wavePeakStrength    = 1.0f;
-    float viewScatterStrength = 1.0f;
-    float lightScatterStrength = 1.0f;
+    // RGB extinction per metre. Red is absorbed faster than green/blue.
+    glm::vec3 absorption          = glm::vec3(0.35f, 0.055f, 0.025f);
+    float transmissionStrength    = 1.0f;
+    // Maximum view-ray integration distance; local geometry supplies light paths.
+    float waterDepth              = 12.0f;
+    float viewScatterStrength = 0.75f;
+    float lightScatterStrength = 2.0f;
     float bubbleDensity       = 0.0f;
     glm::vec3 bubbleColor     = glm::vec3(0.8f, 0.9f, 1.0f);
-    glm::vec3 waterScatterColor = glm::vec3(0.02f, 0.35f, 0.45f);
-    float foamStrength        = 1.0f;
-    // Phase 2 dramatization (A): render-time displacement scaling. Wave
-    // Scale no longer multiplies the spectrum amplitude (that scaled
-    // displacement + slope + foam together and broke shading); instead the
-    // synthesized displacement is scaled here at render time so geometry
-    // (and, via the same uniform, normals) follow — foam stays untouched.
+    glm::vec3 waterScatterColor = glm::vec3(0.008f, 0.060f, 0.035f);
+    float foamStrength        = 1.35f;
+    // Shared with simulation birth/area evaluation by the scenario.
     float displacementScale   = 1.0f;
-    // Whitecap reflectance is roughly 0.4 in linear space; keeping the base
-    // near that value avoids the emissive white sticker look.
-    glm::vec3 foamColor       = glm::vec3(0.42f, 0.44f, 0.43f);
-    float foamRoughnessAdd    = 0.4f;
-    // Phase 2 P4: foam mip bias (finer-than-automatic mip for the sparse
-    // foam field so distant foam doesn't dilute to a faint average).
-    // Negative LOD clamps to level 0 in GLSL, so the near field is
-    // unaffected. Clamped to [-2, 0] at upload.
-    float foamMipBias         = -1.0f;
-    // Residual tint stays gray but readable against dark water.
-    float foamOldColorScale   = 0.72f;
-    // Phase 3 P8: foam micro-normal grain (value noise, analytic gradient).
+    // Art-directed fresh reflectance; residual foam is dimmer and both
+    // layers receive the scene's sun/sky irradiance instead of emitting light.
+    glm::vec3 foamColor       = glm::vec3(0.65f, 0.65f, 0.63f);
+    // Default to the screen footprint's mip. Negative overrides remain
+    // available for debugging, clamped to [-2, 0] at upload.
+    float foamMipBias         = 0.0f;
+    // Older, thinner foam reveals more water and has a lower diffuse response.
+    float foamOldColorScale   = 0.68f;
+    // Foam relief from the same texture used for coverage.
     // 0 = off. Only affects the foam's own diffuse term.
     float foamNormalStrength  = 0.25f;
-    float foamNormalScale     = 3.0f;
     float foamNormalFadeStart = 20.0f;
     float foamNormalFadeEnd   = 80.0f;
-    // Banding fix A2: world-space foam intensity variation — two noise
-    // layers (layer 1 ~1.5x the C3 tile period 64 m -> 96 m, layer 2 ~2x
-    // the C2 tile period 128 m -> 256 m) modulate the foam strength so
-    // adjacent tile copies differ. Breaks the foam-tile "copy-paste"
-    // repetition in top-down view.
+    // Broad material-space density variation. Wave fields remain periodic;
+    // this variation is separate from stochastic detail-texture sampling.
     float foamVariationScale    = 96.0f;
     float foamVariationScale2   = 256.0f;
     float foamVariationStrength = 0.25f;
@@ -187,16 +172,19 @@ private:
     int tileCount_ = 0;
 
     unsigned int environmentCubemap_ = 0;
+    unsigned int nextEnvironmentCubemap_ = 0;
+    float environmentBlend_ = 0.0f;
     // Phase 8a/8c: FFT simulation textures injected per frame (see setter).
     unsigned int displacementFoamTex_ = 0;
     unsigned int slopeDataTex_        = 0;
     // Phase 1: advected foam field (ping-pong current buffer, injected per
     // frame like the other simulation textures).
     unsigned int foamDataTex_         = 0;
+    glm::vec3 foamGrids_[4]{};
+    unsigned int foamDetailTex_       = 0; // borrowed from AssetManager
     float cascadeLength_[4] = {2048.0f, 512.0f, 128.0f, 32.0f};  // L_c (m)
     float displacementWeight_[4] = {1.0f, 1.0f, 1.0f, 1.0f};     // plan 42
     float slopeWeight_[4]        = {1.0f, 1.0f, 1.0f, 1.0f};
-    float foamWeight_[4]         = {0.0f, 0.5f, 1.0f, 0.6f};     // plan 29 (tuned)
     // Phase 10 foam shaping: plan 31 bias (cluster threshold). Bias 0.0: the
     // normalized compression already grades weak->strong foam, and any bias
     // ate the already-small steady values (diagnosed: steady foam ~0.1-0.4

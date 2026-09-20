@@ -1,9 +1,11 @@
 #include "engine/scene/ocean_fft_plan_content.h"
+#include "engine/asset/asset_manager.h"
 
 #include "engine/core/logger.h"
 #include "engine/core/paths.h"
 
 #include <glad/glad.h>
+#include <GLFW/glfw3.h>
 #include <glm/gtc/type_ptr.hpp>
 
 #include <filesystem>
@@ -165,12 +167,25 @@ void buildTileMesh(int cells,
 // ISceneContent interface
 // ---------------------------------------------------------------------------
 
-void OceanFftPlanContent::initialize(engine::asset::AssetManager& /*assetManager*/) {
+void OceanFftPlanContent::initialize(engine::asset::AssetManager& assetManager) {
     if (initialized_) {
         return;
     }
     buildTileGrids();
     buildProgram();
+    // Linear density data, not an sRGB color map. The asset manager owns it.
+    foamDetailTex_ = assetManager.loadTexture("ocean.foam_detail",
+        {engine::core::Paths::texture("ocean/foam_detail.png"), false}).id;
+    if (glfwExtensionSupported("GL_EXT_texture_filter_anisotropic") ||
+        glfwExtensionSupported("GL_ARB_texture_filter_anisotropic")) {
+        // The bundled GL loader predates the core 4.6 anisotropy constants.
+        constexpr GLenum maxAnisotropy = 0x84FF;
+        constexpr GLenum textureAnisotropy = 0x84FE;
+        float maximum = 1.0f;
+        glGetFloatv(maxAnisotropy, &maximum);
+        glTextureParameterf(foamDetailTex_, textureAnisotropy,
+                            (std::min)(maximum, 8.0f));
+    }
 
     nodes_ = {
         {1, "Camera",             "Fly camera",                       false},
@@ -191,6 +206,7 @@ void OceanFftPlanContent::shutdown() {
     }
     ebo17_ = vbo17_ = ebo33_ = vbo33_ = instanceVbo_ = 0;
     vao17_ = vao33_ = 0;
+    foamDetailTex_ = 0;
     if (program_ != 0) { glDeleteProgram(program_);       program_ = 0; }
     tiles_.clear();
     tileCount_ = 0;
@@ -205,13 +221,16 @@ void OceanFftPlanContent::render(SceneRenderMode /*mode*/, Shader& /*shader*/) c
     // The scenario calls renderOcean() directly; no render pass invokes this.
 }
 
+void OceanFftPlanContent::setFoamGrids(const glm::vec3 grids[4]) {
+    for (int i = 0; i < 4; ++i) foamGrids_[i] = grids[i];
+}
+
 void OceanFftPlanContent::setOceanSimulationData(unsigned int displacementFoam,
                                                  unsigned int slopeData,
                                                  unsigned int foamData,
                                                  const float cascadeLengths[4],
                                                  const float displacementWeights[4],
-                                                 const float slopeWeights[4],
-                                                 const float foamWeights[4]) {
+                                                 const float slopeWeights[4]) {
     displacementFoamTex_ = displacementFoam;
     slopeDataTex_        = slopeData;
     foamDataTex_         = foamData;
@@ -219,7 +238,6 @@ void OceanFftPlanContent::setOceanSimulationData(unsigned int displacementFoam,
         cascadeLength_[i]      = cascadeLengths[i];
         displacementWeight_[i] = displacementWeights[i];
         slopeWeight_[i]        = slopeWeights[i];
-        foamWeight_[i]         = foamWeights[i];
     }
 }
 
@@ -240,8 +258,10 @@ void OceanFftPlanContent::setViewportSize(int width, int height) {
     viewportHeight_ = height > 0 ? height : 1;
 }
 
-void OceanFftPlanContent::setEnvironmentCubemap(unsigned int cubemapId) {
+void OceanFftPlanContent::setEnvironmentCubemap(unsigned int cubemapId, unsigned int nextCubemapId, float blend) {
     environmentCubemap_ = cubemapId;
+    nextEnvironmentCubemap_ = nextCubemapId;
+    environmentBlend_ = blend;
     if (cubemapId != 0) {
         // Compute the top mip level from the base width so reflection LOD
         // never samples out of range (plan section 39: lod = roughness *
@@ -284,19 +304,21 @@ void OceanFftPlanContent::renderOcean() const {
     // Phase 12 water shading params (plan section 42).
     glUniform1f(glGetUniformLocation(program_, "uNormalStrength"),      normalStrength);
     glUniform1f(glGetUniformLocation(program_, "uRoughness"),           roughness);
+    glUniform1f(glGetUniformLocation(program_, "uSunGlintSharpness"),    sunGlintSharpness);
     glUniform1f(glGetUniformLocation(program_, "uEnvironmentStrength"), environmentStrength);
-    glUniform1f(glGetUniformLocation(program_, "uSpecNormalStrength"),  specNormalStrength);
     glUniform1f(glGetUniformLocation(program_, "uFogDensity"),          fogDensity);
     glUniform1f(glGetUniformLocation(program_, "uViewScatterStrength"), viewScatterStrength);
     glUniform1f(glGetUniformLocation(program_, "uLightScatterStrength"), lightScatterStrength);
     glUniform3fv(glGetUniformLocation(program_, "uAbsorption"), 1, glm::value_ptr(absorption));
     glUniform1f(glGetUniformLocation(program_, "uTransmissionStrength"), transmissionStrength);
+    glUniform1f(glGetUniformLocation(program_, "uWaterDepth"), waterDepth);
     glUniform1f(glGetUniformLocation(program_, "uBubbleDensity"),       bubbleDensity);
     glUniform3fv(glGetUniformLocation(program_, "uBubbleColor"),   1, glm::value_ptr(bubbleColor));
     glUniform3fv(glGetUniformLocation(program_, "uWaterScatterColor"), 1, glm::value_ptr(waterScatterColor));
     glUniform1f(glGetUniformLocation(program_, "uFoamStrength"),       foamStrength);
+    glBindTextureUnit(5, foamDetailTex_);
+    glUniform1i(glGetUniformLocation(program_, "uFoamDetail"), 5);
     glUniform3fv(glGetUniformLocation(program_, "uFoamColor"),    1, glm::value_ptr(foamColor));
-    glUniform1f(glGetUniformLocation(program_, "uFoamRoughnessAdd"),   foamRoughnessAdd);
     // Phase 2 P4: foam mip bias clamped to [-2, 0] — negative keeps the
     // sparse far-field foam visible; positive would re-dilute it.
     glUniform1f(glGetUniformLocation(program_, "uFoamMipBias"),
@@ -304,7 +326,6 @@ void OceanFftPlanContent::renderOcean() const {
     // Phase 3 P5: aged-tint scale; P8: foam micro-normal grain params.
     glUniform1f(glGetUniformLocation(program_, "uFoamOldColorScale"), foamOldColorScale);
     glUniform1f(glGetUniformLocation(program_, "uFoamNormalStrength"), foamNormalStrength);
-    glUniform1f(glGetUniformLocation(program_, "uFoamNormalScale"),    foamNormalScale);
     glUniform1f(glGetUniformLocation(program_, "uFoamNormalFadeStart"), foamNormalFadeStart);
     glUniform1f(glGetUniformLocation(program_, "uFoamNormalFadeEnd"),   foamNormalFadeEnd);
     // Banding fix A2: two-layer world-space foam intensity variation.
@@ -315,6 +336,10 @@ void OceanFftPlanContent::renderOcean() const {
     // synchronized crest-foam breathing.
     glUniform1f(glGetUniformLocation(program_, "uMaxEnvironmentMip"),  maxEnvironmentMip_);
     glUniform1i(glGetUniformLocation(program_, "uDebugMode"),          debugShadingMode);
+    glActiveTexture(GL_TEXTURE4);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, nextEnvironmentCubemap_);
+    glUniform1i(glGetUniformLocation(program_, "uEnvironmentNext"), 4);
+    glUniform1f(glGetUniformLocation(program_, "uEnvironmentBlend"), environmentBlend_);
 
     // Quadtree LOD + debug-wave knobs.
     glUniform1f(glGetUniformLocation(program_, "uTime"),          time_ * timeScale);
@@ -340,11 +365,11 @@ void OceanFftPlanContent::renderOcean() const {
         glActiveTexture(GL_TEXTURE3);
         glBindTexture(GL_TEXTURE_2D_ARRAY, foamDataTex_);
         glUniform1i(glGetUniformLocation(program_, "uFoamData"), 3);
+        glUniform3fv(glGetUniformLocation(program_, "uFoamGrid"), 4, glm::value_ptr(foamGrids_[0]));
         glUniform1fv(glGetUniformLocation(program_, "uCascadeLength"), 4, cascadeLength_);
         glUniform1fv(glGetUniformLocation(program_, "uCascadeWeight"), 4, displacementWeight_);
         glUniform1f(glGetUniformLocation(program_, "uDisplacementScale"), displacementScale);
         glUniform1fv(glGetUniformLocation(program_, "uSlopeWeight"), 4, slopeWeight_);
-        glUniform1fv(glGetUniformLocation(program_, "uFoamWeight"), 4, foamWeight_);
         glUniform1f(glGetUniformLocation(program_, "uFoamBias"), foamBias_);
         // Phase 8b: distance fades + viewport height (mip selection).
         glUniform1fv(glGetUniformLocation(program_, "uDispFadeStart"), 4, dispFadeStart_);

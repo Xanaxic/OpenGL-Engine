@@ -1,0 +1,77 @@
+#version 430 core
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba16f, binding = 0) uniform writeonly image2DArray uFoamSourceArea;
+uniform sampler2DArray uDisplacement;
+uniform sampler2DArray uDerivatives;
+uniform int uSpectrumSize;
+uniform int uCascade;
+uniform vec3 uFoamGrid; // material-space origin x,z and length in metres
+uniform float uCascadeLength[4];
+uniform float uWavelength[4];
+uniform float uWeight[4];
+uniform float uFadeStart[4];
+uniform float uFadeEnd[4];
+uniform vec3 uCamera;
+uniform float uAltitudeBlend;
+uniform vec2 uChoppiness[4];
+uniform int uEnabled[4];
+uniform float uWaveScale;
+uniform float uJacobianThreshold;
+uniform float uMinimumCompression;
+uniform float uFoamAddRate;
+uniform float uFoamCurvStart;
+uniform float uFoamCurvFull;
+
+void main() {
+    ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(cell, ivec2(uSpectrumSize)))) return;
+    float spacing = uFoamGrid.z / float(uSpectrumSize);
+    vec2 p = uFoamGrid.xy + (vec2(cell) + 0.5) * spacing;
+    float distanceToEye = length(vec3(p - uCamera.xz, uAltitudeBlend * uCamera.y));
+    mat2 deformation = mat2(1.0);
+    vec2 gradient = vec2(0.0);
+    float curvature = 0.0, compressionSum = 0.0, reliefSum = 0.0, wavelengthSum = 0.0;
+    for (int c = 0; c < 4; ++c) {
+        if (uEnabled[c] == 0) continue;
+        float length = uCascadeLength[c];
+        vec2 uv = p / length;
+        float lod = max(log2(spacing * float(uSpectrumSize) / length), 0.0);
+        vec4 derivatives = textureLod(uDerivatives, vec3(uv, c), lod);
+        float weight = uWaveScale * uWeight[c]
+            * (1.0 - smoothstep(uFadeStart[c], uFadeEnd[c], distanceToEye));
+        vec2 chop = uChoppiness[c];
+        mat2 band = weight * mat2(chop.x * derivatives.x, chop.y * derivatives.z,
+                                  chop.x * derivatives.z, chop.y * derivatives.y);
+        deformation += band;
+        // Dimensionless signed curvature: long and short waves at equal
+        // steepness no longer face the same inverse-metre cutoff.
+        curvature -= weight * derivatives.w * uWavelength[c] / 6.283185307;
+        float height = weight * textureLod(uDisplacement, vec3(uv, c), lod).y;
+        float compression = max(-band[0][0] - band[1][1], 0.0);
+        compressionSum += compression;
+        reliefSum += compression * max(height, 0.0);
+        wavelengthSum += compression * uWavelength[c];
+        float step = max(spacing, length / float(uSpectrumSize));
+        vec2 dx = vec2(step / length, 0), dz = dx.yx;
+        gradient += weight * vec2(
+            textureLod(uDisplacement, vec3(uv + dx, c), lod).y - textureLod(uDisplacement, vec3(uv - dx, c), lod).y,
+            textureLod(uDisplacement, vec3(uv + dz, c), lod).y - textureLod(uDisplacement, vec3(uv - dz, c), lod).y) / (2.0 * step);
+    }
+    // Sum derivatives FIRST: the determinant includes cross-band terms.
+    float J = determinant(deformation);
+    float compression = clamp((uJacobianThreshold - J) / max(uJacobianThreshold, 1e-4), 0.0, 1.0);
+    float onset = sqrt(clamp(uMinimumCompression, 0.0, 0.99));
+    float drive = max(compression - onset, 0.0) / (1.0 - onset);
+    float relief = reliefSum / max(compressionSum, 1e-5);
+    float entrainment = 2.0 * relief / (relief + 0.5);
+    float wavelength = wavelengthSum / max(compressionSum, 1e-5);
+    float lifetime = clamp(sqrt(max(wavelength, 0.0) / 32.0), 0.5, 2.0);
+    float yield = mix(0.6, 1.0, smoothstep(8.0, 32.0, wavelength));
+    float source = uFoamAddRate * drive * drive * entrainment * yield
+        * smoothstep(uFoamCurvStart, uFoamCurvFull, curvature);
+    vec3 tx = vec3(deformation[0].x, gradient.x, deformation[0].y);
+    vec3 tz = vec3(deformation[1].x, gradient.y, deformation[1].y);
+    float area = max(length(cross(tx, tz)), 0.05);
+    imageStore(uFoamSourceArea, ivec3(cell, uCascade), vec4(source, area, lifetime, compression));
+}

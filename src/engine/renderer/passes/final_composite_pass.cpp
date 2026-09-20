@@ -66,6 +66,7 @@ void FinalCompositePass::execute(RenderContext& context) {
     shader_->setBool("uEnableBloom", enableBloom);
     shader_->setFloat("uExposure", exposure);
     shader_->setFloat("uBloomStrength", bloomStrength);
+    shader_->setBool("uLinearSceneColor", linearSceneColor_);
     Primitives::renderQuad();
 
     glEnable(GL_DEPTH_TEST);
