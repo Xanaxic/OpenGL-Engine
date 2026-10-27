@@ -6,6 +6,7 @@
 #include "engine/scene/environment_state.h"
 #include "camera.h"
 #include "ocean_foam_gpu_checks.h"
+#include "ocean_foam_coverage_gpu_checks.h"
 #include "ocean_optics_gpu_checks.h"
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
@@ -70,7 +71,7 @@ void saveTexture(GLuint texture, const std::filesystem::path& path, bool hdr) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::cerr << "Usage: OceanRenderCapture output-dir [sea-state=2] [dt=0.05] [motion|still|check|diagnose|decay|glint-motion] [wave-scale=1]\n"; return 2; }
+    if (argc < 2) { std::cerr << "Usage: OceanRenderCapture output-dir [sea-state=2] [dt=0.05] [motion|still|check|diagnose|decay|glint-motion|grid-motion] [wave-scale=1] [cascade-mask=15]\n"; return 2; }
     const std::filesystem::path output(argv[1]);
     std::filesystem::create_directories(output);
     const float seaState = argc > 2 ? std::stof(argv[2]) : 2.0f;
@@ -91,6 +92,7 @@ int main(int argc, char** argv) {
     glDebugMessageCallback(glMessage, nullptr);
     std::cout << "GPU: " << glGetString(GL_RENDERER) << '\n';
     errors += checkOceanFoamGpu();
+    errors += checkOceanFoamCoverageGpu(output);
     errors += checkOceanOpticsGpu();
     if (argc > 4 && std::string(argv[4]) == "check") {
         glfwDestroyWindow(window);

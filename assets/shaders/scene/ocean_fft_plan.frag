@@ -435,6 +435,16 @@ float foamTexture(vec2 position, float scale, float seed, float blur) {
     return clamp(0.411 + dot(w, samples - 0.411) / sqrt(dot(w, w)), 0.0, 1.0);
 }
 
+float freshFoamCoverage(float amount, float detail) {
+    float core = amount / (amount + 1.0);
+    // Keep thin foam unchanged. As fresh foam packs into a dense crest,
+    // lower the texture's black point until the small water gaps close.
+    // Opacity still follows core; the texture continues to shape the normal.
+    float packing = smoothstep(1.0, 5.0, amount);
+    float blackPoint = 0.30 * core + 0.42 * packing;
+    return core * smoothstep(0.26 - blackPoint, 0.72 - blackPoint, detail);
+}
+
 void foamCoverage(vec2 p, float activeAmount, float residualAmount, float age,
                   out float activeCoverage, out float residualCoverage,
                   out float submergedCoverage, out float relief) {
@@ -451,13 +461,7 @@ void foamCoverage(vec2 p, float activeAmount, float residualAmount, float age,
     float oldTexture = mix(
         foamTexture(p - distortion * phase * 6.0, 5.0, 17.0, 1.0 + 3.0 * ageBlend),
         foamTexture(p - distortion * phase2 * 6.0, 5.0, 17.0, 1.0 + 3.0 * ageBlend), blend);
-    // A rational optical-thickness response retains headroom: densities
-    // 1, 2, 4 map to 0.50, 0.67, 0.80 rather than 0.86, 0.98, 1.00.
-    float core = activeAmount / (activeAmount + 1.0);
-    // A dense core comes from the breaker field. Texture erodes its edge;
-    // it cannot replace a whole crest with a single photograph's white net.
-    activeCoverage = core * smoothstep(0.26 - 0.30 * core,
-                                       0.72 - 0.30 * core, freshTexture);
+    activeCoverage = freshFoamCoverage(activeAmount, freshTexture);
     float sheet = residualAmount / (residualAmount + 3.0);
     float breakup = smoothstep(0.24 + 0.16 * ageBlend, 0.78, oldTexture);
     residualCoverage = sheet * breakup * mix(0.75, 0.35, ageBlend);

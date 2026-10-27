@@ -13,7 +13,7 @@
 - [Eidos-Montréal LABS, From Shore to Horizon (GDC 2017), pp. 56–63, 71](https://media.gdcvault.com/gdc2017/Presentations/Longchamps_Nicolas_ShoreToHorizon_NOTES.pdf)：区分吸收、散射、表面泡沫和表层含气水体。当前浅层气泡提亮仍是受破浪限制的近似，未使用三维气泡密度场。
 - [Fabio Suriano, An Introduction to Realistic Ocean Rendering through FFT (Codemotion 2017), slides 31–32](https://www.slideshare.net/slideshow/an-introduction-to-realistic-ocean-rendering-through-fft-fabio-suriano-codemotion-rome-2017/74458025)：用户提供的演讲截图来源，展示了 folding map 与泡沫细节纹理的组合。
 - [NVIDIA / Gaijin, Ocean Simulation and Rendering in War Thunder (CGDC 2015), slides 13–18](https://developer.download.nvidia.com/assets/gameworks/downloads/regular/events/cgdc15/CGDC2015_ocean_simulation_en.pdf)：将破浪区域、随时间衰减的残留和表面伸缩分开，并以它们调制泡沫纹理和表层含气水体。当前实现据此增加独立的二维残留扩散步骤；这不是完整的三维湍流求解。
-- [Crest Ocean System](https://github.com/wave-harmonic/crest/blob/db0658ff0b2e93e4a9e28cc2867509658b0ecc00/crest/Assets/Crest/Crest/Shaders/OceanFoam.hlsl)：参考其随水面运动的多尺度细节与表层含气水体。使用该版本的原始 `foam.png` 作为细节素材；素材来源、固定提交和 MIT 许可证随 `assets/textures/ocean/` 一起分发。
+- [Crest Ocean System](https://github.com/wave-harmonic/crest/blob/db0658ff0b2e93e4a9e28cc2867509658b0ecc00/crest/Assets/Crest/Crest/Shaders/OceanFoam.hlsl)：参考其随水面运动的多尺度细节、表层含气水体和浓度驱动的黑点阈值。使用该版本的原始 `foam.png` 作为细节素材；素材来源、固定提交和 MIT 许可证随 `assets/textures/ocean/` 一起分发。
 - [Ocean-URP, OceanFoam.hlsl](https://github.com/gasgiant/Ocean-URP/blob/47db0cdd15ae12334a73c82735666bcbd1c48476/Assets/OceanSystem/Shaders/OceanFoam.hlsl)：当前破浪与历史残留使用不同的显示路径，避免两个浓度通道最终退化成同一张纹理乘不同强度。
 - [Deliot / Heitz, Procedural Stochastic Textures by Tiling and Blending](https://eheitzresearch.wordpress.com/738-2/)：参考随机平移、旋转及连续混合的思路。这里采用三角网格混合与方差补偿，未实现论文完整的直方图变换和逆变换预处理。
 
@@ -52,7 +52,7 @@ FFT 与导数 mip 在模拟更新阶段完成；泡沫在取得当前镜头位�
 
 ## 细节与光照
 
-- 新生泡沫由局部破浪浓度 `A` 产生核心，响应为 `A/(A+1)`。浓度 1、2、4 对应 0.50、0.67、0.80，替代此前的 0.86、0.98、约 1.00，保留强弱差别。纹理通过宽的平滑区间侵蚀边缘，浓度越高核心越连续。
+- 新生泡沫的覆盖上限仍为 `core = A/(A+1)`，浓度 1、2、4 对应 0.50、0.67、0.80。`freshFoamCoverage` 用 `packing = smoothstep(1,5,A)` 调整细节纹理的黑点：`b = 0.30*core + 0.42*packing`，覆盖为 `core*smoothstep(0.26-b,0.72-b,detail)`。浓度不高于 1 时与已保存基线完全相同；更密的新生核心逐步闭合纹理孔隙，极高浓度趋向完整覆盖。1–5 是本项目浓度单位下的视觉标定区间，不是物理气泡体积分数。泡沫颜色和受光不随此映射额外增亮，纹理仍参与微法线起伏。
 - 残留浓度 `R` 使用更薄的 `R/(R+3)` 响应，再结合较大的破碎纹理和年龄。它不和新生层共用同一张光学厚度图；年龄增加时，残留更薄、漫反射更低、细节更柔和，水色逐渐透出。新生与残留最后以覆盖率合并。
 - 两层使用等比例材质坐标，不额外沿世界风向拉长。细节通过共享三角网格顶点的随机平移、旋转和连续权重混合取样，并近似保留纹理方差。新生名义尺度 2.8 m、残留 5 m，但不再每隔这个距离复制同一形状。原始红通道均值 0.411 用于方差补偿。
 - 残留细节使用局部扰动和两个相位交叉混合，避免相位重置时整片跳变。这只是残留细节的形变近似，并非独立的水流速度或泡沫平流求解。
@@ -104,6 +104,8 @@ OceanRenderCapture output-directory [sea-state=2] [dt=0.05] [motion|still|check|
 
 另验证年龄随扩散与伸缩保持一致、停发后的年龄增长、新沉积降低平均年龄，以及短波残留更快衰减。历史网格检查覆盖整数重定位、从粗层继承新区域和移动到历史域之外时清空。生成检查直接执行生产组合源着色器，验证相同陡度的 0.5 m 和 256 m 浪尖都可起沫且小浪产量较低、多个未破浪波段叠加后起沫、相反压缩抵消、长浪调制不随短纹理重复，以及平缓叠加和单纯抬高不会起沫。
 
+覆盖映射检查直接提取并编译生产片段着色器的 `freshFoamCoverage`，在 GPU 上扫描 257×257 个浓度/细节组合。验证零浓度为空、覆盖有限且不超过核心上限、浓度与细节响应单调连续、薄泡沫仍留孔且透水，以及高浓度时最暗纹理也能闭孔。每次截图输出 `coverage-sweep.csv`；这些数值检查不能代替实际浪面外观的对照。
+
 2026-09-20 glint 与泡沫层次修正的验证：
 
 - 主程序与截图工具完成 Debug 构建；23 项海洋回归检查通过。
@@ -134,5 +136,14 @@ OceanRenderCapture output-directory [sea-state=2] [dt=0.05] [motion|still|check|
 - `large-crest-before-after.png` 上方为旧版、下方为本轮，使用相同镜头与波场时刻。`storm-motion.mp4`、`grid-motion.mp4`、`decay.mp4` 分别记录四秒大浪、四秒横移镜头和八秒停发消散。代表帧未见明显重定位接缝，消散时由白沫过渡到薄残留；这不等于逐帧或独立人工验收。
 - RTX 2060 / 1280×720 的完整更新与绘制查询样本：平静场景 16.26 ms，默认 16.39 ms，大浪 18.54 ms，最大浪幅 19.27 ms。大浪单独场景绘制为 6.57 ms。测量带读回及同步，缺少相同方法的旧版完整帧基线，不能据此承诺固定帧率或性能增量。新增纹理存储约 26.67 MiB。
 - 最大浪幅的原有折叠几何仍会让浪顶白沫显得堆叠，未解决翻卷浪体和完整破浪流体运动。粗层泡沫仍受导数预滤波和历史跨分辨率继承近似限制。`v1-*` 是开发中间结果，交付对照使用 `final-*`。
+
+2026-09-20 新生泡沫核心孔隙修订的验证：
+
+- 用户认可的上一版已保存为提交 `863e57e`，标签 `ocean-baseline-2026-09-20`。本轮只改变新生浓度到覆盖率的映射，泡沫生成、历史积分、残留、年龄、材质颜色及水体光照保持该基线。当前证据在 `.omo/evidence/foam-packing/`。
+- 主程序和截图工具构建完成；23 项海洋回归检查通过。新增四组覆盖映射检查，与原有二十四组一起在真实 GPU 上通过，共二十八组。`coverage-sweep.csv` 包含 66,049 个浓度/细节样本。
+- 同镜头、海况 7 / 浪幅 2 / 时刻 12 秒，平均覆盖率由 9.807% 增至 10.675%，高于 15% 覆盖的像素占比由 16.931% 增至 17.170%。默认海况平均覆盖率由 0.89115% 变为 0.89270%；平静场景仍为 0.006758%，其斜视图逐字节一致。最大海况平均覆盖率由 16.872% 增至 19.063%。这些仍是固定镜头统计，不是全海域覆盖或视觉合格判据。
+- 五次完整截图运行的数值检查和 GL 错误均为零，所读回 HDR 数值有限。每次运行的新生浓度、残留浓度、未叠细节的新生上限、残留年龄，以及隐藏泡沫后的 glint、迎光和背光水面截图，都与组合浪面基线逐字节一致。停发后第 60、120、239 帧（约 2、4、8 秒）也逐字节一致，说明增强没有延伸到稀薄残留。
+- `oblique-before-after.png`、`high-before-after.png`、`low-before-after.png` 上旧下新；`storm-motion.mp4` 是四秒大浪，`decay.mp4` 是八秒停发序列。已检查强浪、默认、最大浪幅和消散代表帧。`density-study.png` 是固定细节纹理、均匀浓度、恒定受光的覆盖研究图，新版覆盖取自 GPU 扫描；它不包含实际浪面和微法线受光，不能当成海面截图。
+- 渲染新增少量标量运算，没有新增运行时纹理或纹理取样。RTX 2060 / 1280×720 大浪完整更新与绘制查询为 17.90 ms，场景绘制为 6.45 ms；与上一轮样本的差异不构成性能提升结论。极端翻折浪形仍会影响厚白沫的外观，当前闭孔参数是视觉近似，未实现真实气泡合并、密度相关寿命或 Jacobian 矩预滤波。
 
 此前 `.omo/evidence/ocean-material/`、`.omo/evidence/foam-rework/`、`.omo/evidence/foam-density/`、`.omo/evidence/foam-crest/` 中的图片已被用户指出视觉不合格。目录名中的 accepted 或 final 不代表用户验收通过。
